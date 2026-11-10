@@ -1,0 +1,13 @@
+Debug/
+Release/
+*.elf
+*.map
+*.bin
+*.hex
+*.o
+*.d
+*.su
+*.log
+*.bak
+.settings/
+panel/**/build/ 
