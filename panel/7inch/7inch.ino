@@ -1,19 +1,92 @@
-#include <Arduino.h>
-#include <Waveshare_ST7262_LVGL.h>
-#include <lvgl.h>
-#include <demos/lv_demos.h>
+ #include <math.h>
+ #include <Arduino.h>
+ #include <Waveshare_ST7262_LVGL.h>
+ #include <lvgl.h>
+ //#include <demos/lv_demos.h>
 
-HardwareSerial STM32Serial(1);
-lv_obj_t *lblStm;
-lv_obj_t *lblEnc;
+ HardwareSerial STM32Serial(1);
+ lv_obj_t *lblStm;
+ lv_obj_t *lblEnc;
 
-void readStm32Response();
+ void readStm32Response();
 
 static void cmdBtnCb(lv_event_t *e)
 {
     char cmd = (char)(intptr_t)lv_event_get_user_data(e);
     STM32Serial.write(cmd);
 }
+
+
+
+#define RT_R   84 //bylo 110
+#define RT_X0 277 // 520   // lewy górny róg piktogramu na ekranie
+#define RT_Y0 103 // 80
+#define NB     7     // liczba łopatek
+#define NP     10    // punktów na łopatkę
+
+
+static volatile bool pumpOn = false;
+static float phase = 0;
+static lv_obj_t *blade[NB];
+static lv_point_t bpts[NB][NP];
+
+static void rotorUpdate() {
+  const float cx = RT_R + 10, cy = RT_R + 10;
+  for (int b = 0; b < NB; b++) {
+    float a0 = phase + b * 2 * M_PI / NB;
+    for (int i = 0; i < NP; i++) {
+      float t = (float)i / (NP - 1);
+      float r = RT_R * (0.08f + 0.80f * t);
+      float a = a0 + 1.1f * t;            // krzywizna łopatki
+      bpts[b][i].x = cx + r * cosf(a);
+      bpts[b][i].y = cy + r * sinf(a);
+    }
+    lv_line_set_points(blade[b], bpts[b], NP);
+  }
+}
+
+static void rotorTimer(lv_timer_t *) {
+  if (!pumpOn) return;
+  phase += 0.12f;
+  if (phase > 2 * M_PI) phase -= 2 * M_PI;
+  rotorUpdate();
+}
+
+static void rotorCreate(lv_obj_t *parent) {
+  static lv_point_t hous[64];
+  const float cx = RT_R + 10, cy = RT_R + 10;
+  int n = 0;
+  // łuk od prawej strony przez dół i lewą do góry (obudowa spiralna)
+  for (int d = 0; d <= 270; d += 10) {
+    float a = (-d) * M_PI / 180.0f;       // start przy prawej, w górę -> lewo...
+    a = (M_PI / 2 + d * M_PI / 180.0f);   // start u góry, przeciwnie do zegara
+    hous[n].x = cx + RT_R * cosf(a);
+    hous[n].y = cy - RT_R * sinf(a);
+    n++;
+  }
+  // wylot: prawy punkt koła, w górę-bok, do góry
+  hous[n++] = {(lv_coord_t)(cx + RT_R), (lv_coord_t)cy};
+  hous[n++] = {(lv_coord_t)(cx + RT_R + 38), (lv_coord_t)cy};
+  hous[n++] = {(lv_coord_t)(cx + RT_R + 38), (lv_coord_t)(cy - RT_R)};
+  hous[n++] = {(lv_coord_t)cx, (lv_coord_t)(cy - RT_R)};
+
+  lv_obj_t *h = lv_line_create(parent);
+  lv_line_set_points(h, hous, n);
+  lv_obj_set_pos(h, RT_X0, RT_Y0);
+  lv_obj_set_style_line_width(h, 3, 0);
+  lv_obj_set_style_line_color(h, lv_color_white(), 0);
+
+  for (int b = 0; b < NB; b++) {
+    blade[b] = lv_line_create(parent);
+    lv_obj_set_pos(blade[b], RT_X0, RT_Y0);
+    lv_obj_set_style_line_width(blade[b], 6, 0);
+    lv_obj_set_style_line_color(blade[b], lv_color_white(), 0);
+    lv_obj_set_style_line_rounded(blade[b], true, 0);
+  }
+  rotorUpdate();
+  lv_timer_create(rotorTimer, 33, NULL);
+}
+
 
 void setup()
 {
@@ -28,7 +101,28 @@ void setup()
 
     lvgl_port_lock(-1);
 
-    lv_demo_widgets();
+    //lv_demo_widgets();
+    
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x101820), 0);
+    lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, 0);
+    lv_obj_clean(lv_scr_act());
+
+    rotorCreate(lv_layer_top());
+
+    lv_obj_t *btnP = lv_btn_create(lv_layer_top());
+    
+    // lv_obj_set_size(btnP, 150, 60);
+    // lv_obj_set_pos(btnP, RT_X0 + 20, RT_Y0 + 250)
+
+    lv_obj_set_size(btnP, 128, 51);
+    lv_obj_set_pos(btnP, 336, 316);    
+
+    lv_obj_t *lp = lv_label_create(btnP);
+    lv_label_set_text(lp, "POMPA");
+    lv_obj_center(lp);
+    lv_obj_add_event_cb(btnP, [](lv_event_t *e) {
+    STM32Serial.write(pumpOn ? 'x' : 's');
+    }, LV_EVENT_CLICKED, NULL);
 
     lblStm = lv_label_create(lv_layer_top());
 
@@ -70,7 +164,8 @@ void loop()
     if (millis() - lastPing > 2000)
     {
         lastPing = millis();
-        STM32Serial.print("p");
+        //STM32Serial.print("p");
+        STM32Serial.write('q');
     }
 
     readStm32Response();
@@ -92,10 +187,18 @@ void readStm32Response()
             if (response.length() > 0)
             {
                 lvgl_port_lock(-1);
+
                 if (response.startsWith("ENC="))
-                    lv_label_set_text_fmt(lblEnc, "Enkoder: %s", response.c_str() + 4);
-                else
-                    lv_label_set_text_fmt(lblStm, "STM32: %s", response.c_str());
+                lv_label_set_text_fmt(lblEnc, "Enkoder: %s", response.c_str() + 4);
+                else {
+                if (response.startsWith("PUMP="))
+                    pumpOn = (response[5] == '1');
+                lv_label_set_text_fmt(lblStm, "STM32: %s", response.c_str());
+}
+                // if (response.startsWith("ENC="))
+                //     lv_label_set_text_fmt(lblEnc, "Enkoder: %s", response.c_str() + 4);
+                // else
+                //     lv_label_set_text_fmt(lblStm, "STM32: %s", response.c_str());
                 lvgl_port_unlock();
             }
 

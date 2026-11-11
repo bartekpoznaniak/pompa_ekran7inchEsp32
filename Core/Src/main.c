@@ -52,7 +52,7 @@ UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-
+static uint8_t pump_on = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -84,7 +84,7 @@ int main(void)
 	uint32_t led_tick = 0;
 	uint8_t rx1;
 	uint8_t rx2;
-	char tx[96];
+	//char tx[96];
 
 
   /* USER CODE END 1 */
@@ -138,12 +138,12 @@ int main(void)
         HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
       }
 
-      if (HAL_UART_Receive(&huart1, &rx1, 1, 1) == HAL_OK)
+      if (HAL_UART_Receive(&huart1, &rx1, 1, 0) == HAL_OK)
       {
         handle_cmd(&huart1, rx1);
       }
 
-      if (HAL_UART_Receive(&huart2, &rx2, 1, 1) == HAL_OK)
+      if (HAL_UART_Receive(&huart2, &rx2, 1, 0) == HAL_OK)
       {
         handle_cmd(&huart2, rx2);
       }
@@ -218,6 +218,12 @@ static void MX_TIM3_Init(void)
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   sConfig.EncoderMode = TIM_ENCODERMODE_TI1;
+
+  //Kotwica MX_TIM3_Init. Przy prawdziwym enkoderze zmień TIM_ENCODERMODE_TI1 na
+  //TIM_ENCODERMODE_TI12. Najlepiej zrobić to w CubeMX, bo przy regeneracji
+  //kodu ręczna zmiana zniknie.
+
+
   sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
@@ -381,6 +387,16 @@ static void handle_cmd(UART_HandleTypeDef *h, uint8_t c)
     case 'e':
         snprintf(tx, sizeof(tx), "ENC=%d\r\n", (int16_t)__HAL_TIM_GET_COUNTER(&htim3));
         break;
+
+
+    case 's':
+    case 'x':
+    case 'q':
+    if (c == 's') pump_on = 1;
+    if (c == 'x') pump_on = 0;
+    snprintf(tx, sizeof(tx), "PUMP=%d\r\n", pump_on);
+    break;
+
 
     case 'h':
         snprintf(tx, sizeof(tx), "p e z u d h\r\n");
