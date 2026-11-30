@@ -7,6 +7,8 @@
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
+lv_obj_t *lblPls; // PATCH-TEST
+lv_obj_t *lblBtn;
 
  void readStm32Response();
 
@@ -147,6 +149,27 @@ void setup()
     }
 
     lv_label_set_text(lblStm, "STM32: czekam...");
+
+// PATCH-TEST UI
+lblPls = lv_label_create(lv_layer_top());
+lv_label_set_text(lblPls, "Impulsy: ---");
+lv_obj_set_style_text_color(lblPls, lv_color_hex(0xFFFFFF), 0);
+lv_obj_set_style_bg_color(lblPls, lv_color_hex(0x000000), 0);
+lv_obj_set_style_bg_opa(lblPls, LV_OPA_COVER, 0);
+lv_obj_align(lblPls, LV_ALIGN_TOP_MID, 0, 70);
+lblBtn = lv_label_create(lv_layer_top());
+lv_label_set_text(lblBtn, "Przyciski(maska): ---");
+lv_obj_set_style_text_color(lblBtn, lv_color_hex(0xFFFFFF), 0);
+lv_obj_set_style_bg_color(lblBtn, lv_color_hex(0x000000), 0);
+lv_obj_set_style_bg_opa(lblBtn, LV_OPA_COVER, 0);
+lv_obj_align(lblBtn, LV_ALIGN_TOP_LEFT, 10, 5);
+lv_obj_t *bz = lv_btn_create(lv_layer_top());
+lv_obj_set_size(bz, 120, 50);
+lv_obj_align(bz, LV_ALIGN_TOP_RIGHT, -10, 5);
+lv_obj_add_event_cb(bz, [](lv_event_t *e) { STM32Serial.write('c'); }, LV_EVENT_CLICKED, NULL);
+lv_obj_t *bzl = lv_label_create(bz);
+lv_label_set_text(bzl, "ZERUJ IMP");
+lv_obj_center(bzl);
     lv_obj_set_style_text_color(lblStm, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_color(lblStm, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(lblStm, LV_OPA_COVER, 0);
@@ -191,7 +214,15 @@ void readStm32Response()
                 if (response.startsWith("ENC="))
                 lv_label_set_text_fmt(lblEnc, "Enkoder: %s", response.c_str() + 4);
                 else {
-                if (response.startsWith("PUMP="))
+                if (response.startsWith("PLS=")) // PATCH-TEST
+lv_label_set_text_fmt(lblPls, "Impulsy: %s", response.c_str() + 4);
+else if (response.startsWith("BM="))
+lv_label_set_text_fmt(lblBtn, "Przyciski(maska): %s", response.c_str() + 3);
+else if (response.startsWith("RUN=") || response.startsWith("FLOW=")) // PATCH-DOZOWNIK
+pumpOn = true;
+else if (response.startsWith("DONE=") || response.startsWith("ERR="))
+pumpOn = false;
+else if (response.startsWith("PUMP="))
                     pumpOn = (response[5] == '1');
                 lv_label_set_text_fmt(lblStm, "STM32: %s", response.c_str());
 }
