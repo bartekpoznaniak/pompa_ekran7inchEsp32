@@ -38,6 +38,18 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
+/* PATCH-DOZOWNIK PD */
+#define NBTN 9
+#define NLED 8
+#define LIGHT_ON  GPIO_PIN_SET      /* ZMIEN jesli lampka aktywna niskim */
+#define LIGHT_OFF GPIO_PIN_RESET
+#define PUMP_PORT GPIOB             /* TODO: ustaw pin stycznika pompy */
+#define PUMP_PIN  GPIO_PIN_15       /* TODO */
+#define PUMP_ON   GPIO_PIN_SET
+#define PUMP_OFF  GPIO_PIN_RESET
+#define NOFLOW_MS 5000U
+typedef struct { GPIO_TypeDef *p; uint16_t n; } Pin_t;
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -53,6 +65,20 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 static uint8_t pump_on = 0;
+
+/* PATCH-DOZOWNIK PV */
+static const Pin_t btn[NBTN] = {
+ {GPIOA,GPIO_PIN_6},{GPIOB,GPIO_PIN_1},{GPIOB,GPIO_PIN_4},{GPIOB,GPIO_PIN_6},
+ {GPIOA,GPIO_PIN_0},{GPIOA,GPIO_PIN_4},{GPIOA,GPIO_PIN_10},{GPIOA,GPIO_PIN_8},{GPIOA,GPIO_PIN_9}};
+static const Pin_t led[NLED] = {
+ {GPIOB,GPIO_PIN_0},{GPIOB,GPIO_PIN_3},{GPIOB,GPIO_PIN_5},{GPIOB,GPIO_PIN_7},
+ {GPIOA,GPIO_PIN_1},{GPIOA,GPIO_PIN_5},{GPIOA,GPIO_PIN_7},{GPIOA,GPIO_PIN_11}};
+static uint32_t ml_set[NBTN] = {500,500,500,500,500,500,500,500,500};
+static uint8_t  btn_prev[NBTN], btn_cnt[NBTN];
+static volatile uint32_t flow_pulses = 0;
+static uint32_t pulses_per_l = 1000;
+static int8_t   run_idx = -1;
+static uint32_t run_target, run_last_pulse_tick, run_last_report;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -63,6 +89,14 @@ static void MX_USART2_UART_Init(void);
 static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 static void handle_cmd(UART_HandleTypeDef *h, uint8_t c);
+
+/* PATCH-DOZOWNIK PFP */
+static void app_init(void);
+static void app_poll(void);
+static void run_start(int i);
+static void run_stop(int done);
+static void tx_line(const char *s);
+static void pump_set(uint8_t on);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -112,6 +146,7 @@ int main(void)
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
+  app_init();
 
     uint8_t hello[] = "Hello z STM32F103\r\n";
 
@@ -137,6 +172,8 @@ int main(void)
         led_tick = HAL_GetTick();
         HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
       }
+
+      app_poll();
 
       if (HAL_UART_Receive(&huart1, &rx1, 1, 0) == HAL_OK)
       {
@@ -358,6 +395,105 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/* PATCH-DOZOWNIK FUNCS */
+static void tx_line(const char *s)
+{
+  HAL_UART_Transmit(&huart1, (uint8_t *)s, (uint16_t)strlen(s), 50);
+  HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)strlen(s), 50);
+}
+
+static void pump_set(uint8_t on)
+{
+  HAL_GPIO_WritePin(PUMP_PORT, PUMP_PIN, on ? PUMP_ON : PUMP_OFF);
+  pump_on = on;
+}
+
+static void app_init(void)
+{
+  GPIO_InitTypeDef g = {0};
+  __HAL_RCC_AFIO_CLK_ENABLE();
+  __HAL_AFIO_REMAP_SWJ_NOJTAG();           /* zwalnia PB3/PB4, zostaje SWD */
+  g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_PULLUP;
+  for (int i = 0; i < NBTN; i++) { g.Pin = btn[i].n; HAL_GPIO_Init(btn[i].p, &g); btn_prev[i] = 1; }
+  g.Mode = GPIO_MODE_OUTPUT_PP; g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW;
+  for (int i = 0; i < NLED; i++) {
+    HAL_GPIO_WritePin(led[i].p, led[i].n, LIGHT_OFF);
+    g.Pin = led[i].n; HAL_GPIO_Init(led[i].p, &g);
+  }
+  HAL_GPIO_WritePin(PUMP_PORT, PUMP_PIN, PUMP_OFF);
+  g.Pin = PUMP_PIN; HAL_GPIO_Init(PUMP_PORT, &g);
+  g.Pin = GPIO_PIN_15; g.Mode = GPIO_MODE_IT_FALLING; g.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOB, &g);
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+}
+
+/* Jesli CubeMX wygeneruje wlasny EXTI15_10_IRQHandler w stm32f1xx_it.c, usun ten ponizej */
+void EXTI15_10_IRQHandler(void) { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_15); }
+void HAL_GPIO_EXTI_Callback(uint16_t pin) { if (pin == GPIO_PIN_15) flow_pulses++; }
+
+static void run_start(int i)
+{
+  char t[40];
+  if (run_idx >= 0) return;
+  run_idx = (int8_t)i;
+  flow_pulses = 0;
+  run_target = (uint32_t)(((uint64_t)ml_set[i] * pulses_per_l) / 1000U);
+  run_last_pulse_tick = run_last_report = HAL_GetTick();
+  pump_set(1);
+  snprintf(t, sizeof(t), "RUN=%d,%lu\r\n", i, (unsigned long)ml_set[i]);
+  tx_line(t);
+}
+
+static void run_stop(int done)
+{
+  char t[40];
+  pump_set(0);
+  if (run_idx >= 0 && run_idx < NLED) HAL_GPIO_WritePin(led[run_idx].p, led[run_idx].n, LIGHT_OFF);
+  if (done) snprintf(t, sizeof(t), "DONE=%d\r\n", run_idx);
+  else      snprintf(t, sizeof(t), "ERR=NOFLOW\r\n");
+  tx_line(t);
+  run_idx = -1;
+}
+
+static void app_poll(void)
+{
+  static uint32_t t_btn = 0, t_blink = 0, last_cnt = 0;
+  uint32_t now = HAL_GetTick();
+
+  if (now - t_btn >= 5U) {
+    t_btn = now;
+    for (int i = 0; i < NBTN; i++) {
+      uint8_t s = (uint8_t)HAL_GPIO_ReadPin(btn[i].p, btn[i].n);
+      if (s == btn_prev[i]) btn_cnt[i] = 0;
+      else if (++btn_cnt[i] >= 4) {
+        btn_prev[i] = s; btn_cnt[i] = 0;
+        if (s == GPIO_PIN_RESET) {
+          char t[16]; snprintf(t, sizeof(t), "BTN=%d\r\n", i); tx_line(t);
+          run_start(i);
+        }
+      }
+    }
+  }
+
+  if (run_idx >= 0) {
+    uint32_t p = flow_pulses;
+    if (p != last_cnt) { last_cnt = p; run_last_pulse_tick = now; }
+    if (run_idx < NLED && now - t_blink >= 250U) {
+      t_blink = now; HAL_GPIO_TogglePin(led[run_idx].p, led[run_idx].n);
+    }
+    if (p >= run_target) run_stop(1);
+    else if (now - run_last_pulse_tick > NOFLOW_MS) run_stop(0);
+    else if (now - run_last_report >= 200U) {
+      char t[48];
+      run_last_report = now;
+      snprintf(t, sizeof(t), "FLOW=%lu,%lu\r\n",
+               (unsigned long)(((uint64_t)p * 1000U) / pulses_per_l), (unsigned long)ml_set[run_idx]);
+      tx_line(t);
+    }
+  }
+}
 static void handle_cmd(UART_HandleTypeDef *h, uint8_t c)
 {
     char tx[64];
@@ -392,8 +528,8 @@ static void handle_cmd(UART_HandleTypeDef *h, uint8_t c)
     case 's':
     case 'x':
     case 'q':
-    if (c == 's') pump_on = 1;
-    if (c == 'x') pump_on = 0;
+    if (c == 's') pump_set(1);
+    if (c == 'x') pump_set(0);
     snprintf(tx, sizeof(tx), "PUMP=%d\r\n", pump_on);
     break;
 
