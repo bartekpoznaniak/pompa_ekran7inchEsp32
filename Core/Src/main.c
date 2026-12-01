@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  *
+  * BP3
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -39,15 +39,16 @@
 /* USER CODE BEGIN PD */
 
 /* PATCH-DOZOWNIK PD */
-#define NBTN 9
+#define NBTN 8
 #define NLED 8
 #define LIGHT_ON  GPIO_PIN_SET      /* ZMIEN jesli lampka aktywna niskim */
 #define LIGHT_OFF GPIO_PIN_RESET
 #define PUMP_PORT GPIOB             /* TODO: ustaw pin stycznika pompy */
-#define PUMP_PIN  GPIO_PIN_15       /* TODO */
+#define PUMP_PIN  GPIO_PIN_15       /* wg schematu: stycznik pompy PB15 */
 #define PUMP_ON   GPIO_PIN_SET
 #define PUMP_OFF  GPIO_PIN_RESET
 #define NOFLOW_MS 5000U
+#define TEST_MODE 1   /* PATCH-TEST: 1=test lampek/impulsow, 0=normalna praca */
 typedef struct { GPIO_TypeDef *p; uint16_t n; } Pin_t;
 
 /* USER CODE END PD */
@@ -69,11 +70,11 @@ static uint8_t pump_on = 0;
 /* PATCH-DOZOWNIK PV */
 static const Pin_t btn[NBTN] = {
  {GPIOA,GPIO_PIN_6},{GPIOB,GPIO_PIN_1},{GPIOB,GPIO_PIN_4},{GPIOB,GPIO_PIN_6},
- {GPIOA,GPIO_PIN_0},{GPIOA,GPIO_PIN_4},{GPIOA,GPIO_PIN_10},{GPIOA,GPIO_PIN_8},{GPIOA,GPIO_PIN_9}};
+ {GPIOA,GPIO_PIN_0},{GPIOA,GPIO_PIN_4},{GPIOA,GPIO_PIN_10},{GPIOA,GPIO_PIN_8}};
 static const Pin_t led[NLED] = {
  {GPIOB,GPIO_PIN_0},{GPIOB,GPIO_PIN_3},{GPIOB,GPIO_PIN_5},{GPIOB,GPIO_PIN_7},
- {GPIOA,GPIO_PIN_1},{GPIOA,GPIO_PIN_5},{GPIOA,GPIO_PIN_7},{GPIOA,GPIO_PIN_11}};
-static uint32_t ml_set[NBTN] = {500,500,500,500,500,500,500,500,500};
+ {GPIOA,GPIO_PIN_1},{GPIOA,GPIO_PIN_5},{GPIOA,GPIO_PIN_7},{GPIOA,GPIO_PIN_9}};
+static uint32_t ml_set[NBTN] = {500,500,500,500,500,500,500,500};
 static uint8_t  btn_prev[NBTN], btn_cnt[NBTN];
 static volatile uint32_t flow_pulses = 0;
 static uint32_t pulses_per_l = 1000;
@@ -418,20 +419,20 @@ static void app_init(void)
   for (int i = 0; i < NBTN; i++) { g.Pin = btn[i].n; HAL_GPIO_Init(btn[i].p, &g); btn_prev[i] = 1; }
   g.Mode = GPIO_MODE_OUTPUT_PP; g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW;
   for (int i = 0; i < NLED; i++) {
-    HAL_GPIO_WritePin(led[i].p, led[i].n, LIGHT_OFF);
+    HAL_GPIO_WritePin(led[i].p, led[i].n, LIGHT_ON);
     g.Pin = led[i].n; HAL_GPIO_Init(led[i].p, &g);
   }
   HAL_GPIO_WritePin(PUMP_PORT, PUMP_PIN, PUMP_OFF);
   g.Pin = PUMP_PIN; HAL_GPIO_Init(PUMP_PORT, &g);
-  g.Pin = GPIO_PIN_15; g.Mode = GPIO_MODE_IT_FALLING; g.Pull = GPIO_PULLUP;
-  HAL_GPIO_Init(GPIOB, &g);
+  g.Pin = GPIO_PIN_11; g.Mode = GPIO_MODE_IT_FALLING; g.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &g);
   HAL_NVIC_SetPriority(EXTI15_10_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 }
 
 /* Jesli CubeMX wygeneruje wlasny EXTI15_10_IRQHandler w stm32f1xx_it.c, usun ten ponizej */
-void EXTI15_10_IRQHandler(void) { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_15); }
-void HAL_GPIO_EXTI_Callback(uint16_t pin) { if (pin == GPIO_PIN_15) flow_pulses++; }
+void EXTI15_10_IRQHandler(void) { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_11); }
+void HAL_GPIO_EXTI_Callback(uint16_t pin) { if (pin == GPIO_PIN_11) flow_pulses++; }
 
 static void run_start(int i)
 {
@@ -450,11 +451,56 @@ static void run_stop(int done)
 {
   char t[40];
   pump_set(0);
-  if (run_idx >= 0 && run_idx < NLED) HAL_GPIO_WritePin(led[run_idx].p, led[run_idx].n, LIGHT_OFF);
+  if (run_idx >= 0 && run_idx < NLED) HAL_GPIO_WritePin(led[run_idx].p, led[run_idx].n, LIGHT_ON);
   if (done) snprintf(t, sizeof(t), "DONE=%d\r\n", run_idx);
   else      snprintf(t, sizeof(t), "ERR=NOFLOW\r\n");
   tx_line(t);
   run_idx = -1;
+}
+
+
+/* PATCH-TEST BLOCK */
+static void test_press(int i);
+static void test_tick(uint32_t now);
+static uint8_t blink_en[NLED] = {1,1,1,1,1,1,1,1};
+static uint8_t blink_ph = 0;
+static uint32_t blink_on_tick = 0;
+
+static void test_press(int i)
+{
+  char t[24];
+  /* PATCH-V2: 8 s po starcie ignoruj przyciski (test samych wyjsc); potem ignoruj OFF i 150 ms po wlaczeniu zasilania */
+  if (HAL_GetTick() < 8000U) return;
+  if (i < NLED && blink_en[i] && (!blink_ph || (HAL_GetTick() - blink_on_tick) < 150U)) return;
+  if (i < NLED) {
+    blink_en[i] ^= 1U;
+    if (!blink_en[i]) HAL_GPIO_WritePin(led[i].p, led[i].n, LIGHT_ON);
+    snprintf(t, sizeof(t), "TB=%d,%d\r\n", i, blink_en[i]);
+  } else {
+    snprintf(t, sizeof(t), "TB=%d,-\r\n", i);
+  }
+  tx_line(t);
+}
+
+static void test_tick(uint32_t now)
+{
+  static uint32_t t_bl = 0, t_pl = 0, last_pls = 0xFFFFFFFFU;
+  static uint16_t last_mask = 0xFFFFU;
+  char t[32];
+  if (now - t_bl >= 250U) {
+    t_bl = now; blink_ph ^= 1U;
+    if (blink_ph) blink_on_tick = now;
+    for (int i = 0; i < NLED; i++)
+      if (blink_en[i]) HAL_GPIO_WritePin(led[i].p, led[i].n, blink_ph ? LIGHT_ON : LIGHT_OFF);
+  }
+  uint16_t m = 0;
+  for (int i = 0; i < NBTN; i++) if (btn_prev[i] == GPIO_PIN_RESET) m |= (uint16_t)(1U << i);
+  if (m != last_mask) { last_mask = m; snprintf(t, sizeof(t), "BM=%03X\r\n", m); tx_line(t); }
+  if (now - t_pl >= 100U) {
+    uint32_t p = flow_pulses;
+    t_pl = now;
+    if (p != last_pls) { last_pls = p; snprintf(t, sizeof(t), "PLS=%lu\r\n", (unsigned long)p); tx_line(t); }
+  }
 }
 
 static void app_poll(void)
@@ -471,11 +517,13 @@ static void app_poll(void)
         btn_prev[i] = s; btn_cnt[i] = 0;
         if (s == GPIO_PIN_RESET) {
           char t[16]; snprintf(t, sizeof(t), "BTN=%d\r\n", i); tx_line(t);
-          run_start(i);
+          if (TEST_MODE) test_press(i); else          run_start(i);
         }
       }
     }
   }
+
+  if (TEST_MODE) test_tick(now);
 
   if (run_idx >= 0) {
     uint32_t p = flow_pulses;
@@ -533,6 +581,17 @@ static void handle_cmd(UART_HandleTypeDef *h, uint8_t c)
     snprintf(tx, sizeof(tx), "PUMP=%d\r\n", pump_on);
     break;
 
+
+    case 'c':
+        flow_pulses = 0;
+        snprintf(tx, sizeof(tx), "PLS=0\r\n");
+        break;
+
+    case 'i': /* PATCH-FIX2 diag */
+        snprintf(tx, sizeof(tx), "DBG A11=%d PLS=%lu A=%04X B=%04X\r\n",
+                 (int)HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_11), (unsigned long)flow_pulses,
+                 (unsigned)GPIOA->ODR, (unsigned)GPIOB->ODR);
+        break;
 
     case 'h':
         snprintf(tx, sizeof(tx), "p e z u d h\r\n");
