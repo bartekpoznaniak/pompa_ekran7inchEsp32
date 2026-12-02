@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP3
+  * BP4
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -45,8 +45,8 @@
 #define LIGHT_OFF GPIO_PIN_RESET
 #define PUMP_PORT GPIOB             /* TODO: ustaw pin stycznika pompy */
 #define PUMP_PIN  GPIO_PIN_15       /* wg schematu: stycznik pompy PB15 */
-#define PUMP_ON   GPIO_PIN_SET
-#define PUMP_OFF  GPIO_PIN_RESET
+#define PUMP_ON   GPIO_PIN_RESET
+#define PUMP_OFF  GPIO_PIN_SET
 #define NOFLOW_MS 5000U
 #define TEST_MODE 1   /* PATCH-TEST: 1=test lampek/impulsow, 0=normalna praca */
 typedef struct { GPIO_TypeDef *p; uint16_t n; } Pin_t;
@@ -424,7 +424,7 @@ static void app_init(void)
   }
   HAL_GPIO_WritePin(PUMP_PORT, PUMP_PIN, PUMP_OFF);
   g.Pin = PUMP_PIN; HAL_GPIO_Init(PUMP_PORT, &g);
-  g.Pin = GPIO_PIN_11; g.Mode = GPIO_MODE_IT_FALLING; g.Pull = GPIO_NOPULL;
+  g.Pin = GPIO_PIN_11; g.Mode = GPIO_MODE_IT_FALLING; g.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOA, &g);
   HAL_NVIC_SetPriority(EXTI15_10_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);

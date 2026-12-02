@@ -3,7 +3,7 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-
+// VERSIOION BP4
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
@@ -90,6 +90,38 @@ static void rotorCreate(lv_obj_t *parent) {
 }
 
 
+
+/* PATCH-UI: styl "glass" przycisku (gradient, zielony pasek, stan wcisniety) */
+static void styleGlassBtn(lv_obj_t *b)
+{
+  lv_obj_set_style_radius(b, 12, 0);
+  lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x7A7A7A), 0);
+  lv_obj_set_style_bg_grad_color(b, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_grad_dir(b, LV_GRAD_DIR_VER, 0);
+  lv_obj_set_style_bg_main_stop(b, 0, 0);
+  lv_obj_set_style_bg_grad_stop(b, 140, 0);
+  lv_obj_set_style_border_width(b, 1, 0);
+  lv_obj_set_style_border_color(b, lv_color_hex(0x202020), 0);
+  lv_obj_set_style_shadow_width(b, 0, 0);
+  lv_obj_set_style_text_color(b, lv_color_white(), 0);
+
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x3A3A3A), LV_STATE_PRESSED);
+  lv_obj_set_style_bg_grad_color(b, lv_color_hex(0x000000), LV_STATE_PRESSED);
+  lv_obj_set_style_translate_y(b, 1, LV_STATE_PRESSED);
+
+  lv_obj_t *band = lv_obj_create(b);
+  lv_obj_remove_style_all(band);
+  lv_obj_set_size(band, 12, LV_PCT(100));
+  lv_obj_align(band, LV_ALIGN_RIGHT_MID, -14, 0);
+  lv_obj_set_style_bg_opa(band, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(band, lv_color_hex(0x7CFF4A), 0);
+  lv_obj_set_style_bg_grad_color(band, lv_color_hex(0x1E9A12), 0);
+  lv_obj_set_style_bg_grad_dir(band, LV_GRAD_DIR_VER, 0);
+  lv_obj_clear_flag(band, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(band, LV_OBJ_FLAG_SCROLLABLE);
+}
+
 void setup()
 {
     Serial.begin(115200);
@@ -112,6 +144,7 @@ void setup()
     rotorCreate(lv_layer_top());
 
     lv_obj_t *btnP = lv_btn_create(lv_layer_top());
+    styleGlassBtn(btnP); // PATCH-UI
     
     // lv_obj_set_size(btnP, 150, 60);
     // lv_obj_set_pos(btnP, RT_X0 + 20, RT_Y0 + 250)
