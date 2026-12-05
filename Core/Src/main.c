@@ -45,8 +45,8 @@
 #define LIGHT_OFF GPIO_PIN_RESET
 #define PUMP_PORT GPIOB             /* TODO: ustaw pin stycznika pompy */
 #define PUMP_PIN  GPIO_PIN_15       /* wg schematu: stycznik pompy PB15 */
-#define PUMP_ON   GPIO_PIN_RESET
-#define PUMP_OFF  GPIO_PIN_SET
+#define PUMP_ON   GPIO_PIN_SET
+#define PUMP_OFF  GPIO_PIN_RESET
 #define NOFLOW_MS 5000U
 #define TEST_MODE 1   /* PATCH-TEST: 1=test lampek/impulsow, 0=normalna praca */
 typedef struct { GPIO_TypeDef *p; uint16_t n; } Pin_t;
