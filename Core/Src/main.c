@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP41
+  * BP4
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -48,7 +48,10 @@
 #define PUMP_PIN  GPIO_PIN_15
 #define PUMP_ON   GPIO_PIN_SET
 #define PUMP_OFF  GPIO_PIN_RESET
-#define NOFLOW_MS 5000U
+#define NOFLOW_START_MS 5000U       /* od startu/wznowienia do pierwszego impulsu */
+#define NOFLOW_RUN_MS   2000U       /* przerwa w impulsach w trakcie pracy */
+#define SETTLE_QUIET_MS 1000U       /* koniec wybiegu: tyle ms bez impulsu */
+#define SETTLE_MAX_MS   4000U       /* twardy limit liczenia wybiegu */
 
 #define DOSE_COUNT     4            /* ile przyciskow dozy (bity 0..DOSE_COUNT-1 maski BM) */
 #define BTN_START      4            /* maska 0x010 = PA0 */
@@ -117,6 +120,13 @@ static int8_t   run_idx = -1;
 static uint32_t run_target, run_ml, run_last_pulse_tick, run_last_report, run_last_cnt;
 static uint32_t boot_t0, ses_ml, manual_t0;
 static uint8_t  boot_done, manual_on, nv_enabled;
+/* PATCH-ETAP2 PV */
+typedef enum { ST_READY = 0, ST_RUN, ST_PAUSE, ST_ALARM } St_t;
+static St_t st = ST_READY;
+static uint8_t  settling, fin_pending, got_pulse;
+static uint32_t settle_t0, last_ml;
+static volatile uint32_t ts_ms[8];        /* znaczniki czasu ostatnich impulsow (pomiar l/min) */
+static volatile uint8_t  ts_head, ts_n;
 static NvRec_t  cfg;
 /* USER CODE END PV */
 
@@ -133,7 +143,7 @@ static void handle_cmd(UART_HandleTypeDef *h, uint8_t c);
 static void app_init(void);
 static void app_poll(void);
 static void run_start(int i);
-static void run_stop(int mode);
+static void end_run(int mode);
 static void tx_line(const char *s);
 static void pump_set(uint8_t on);
 static void send_cfg(void);
@@ -654,43 +664,84 @@ static void app_init(void)
 
 /* Jesli CubeMX wygeneruje wlasny EXTI15_10_IRQHandler w stm32f1xx_it.c, usun ten ponizej */
 void EXTI15_10_IRQHandler(void) { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_11); }
-void HAL_GPIO_EXTI_Callback(uint16_t pin) { if (pin == GPIO_PIN_11) flow_pulses++; }
-
-static void run_start(int i)
+void HAL_GPIO_EXTI_Callback(uint16_t pin)
 {
-  char t[48];
-  if (run_idx >= 0 || i < 0 || i >= DOSE_COUNT) return;
-  run_idx = (int8_t)i;
-  manual_on = 0;
-  flow_pulses = 0; run_last_cnt = 0;
-  run_ml = (uint32_t)cfg.dose_dl[i] * 100UL;
-  run_target = (uint32_t)((((uint64_t)run_ml * cfg.ppl_milli) + 500000ULL) / 1000000ULL);
-  if (run_target == 0) run_target = 1;
-  run_last_pulse_tick = run_last_report = HAL_GetTick();
-  pump_set(1);
-  snprintf(t, sizeof(t), "RUN=%d,%lu\r\n", i, (unsigned long)run_ml);
-  tx_line(t);
-  tx_line("PUMP=1\r\n");
+  if (pin == GPIO_PIN_11) {
+    flow_pulses++;
+    ts_head = (uint8_t)((ts_head + 1U) & 7U);
+    ts_ms[ts_head] = HAL_GetTick();
+    if (ts_n < 8U) ts_n++;
+  }
 }
 
-/* mode: 1 = zakonczone, 0 = brak przeplywu, 2 = przerwane przyciskiem STOP */
-static void run_stop(int mode)
+/* PATCH-ETAP2 FUNCS */
+static uint32_t cur_ml(void)
 {
-  char t[48];
-  uint32_t p = flow_pulses;
-  uint32_t ml = (uint32_t)(((uint64_t)p * 1000000ULL) / cfg.ppl_milli);
-  int idx = run_idx;
-  pump_set(0);
-  run_idx = -1;
-  ses_ml += ml;
-  cfg.total_ml += ml;
-  if (mode == 1)      snprintf(t, sizeof(t), "DONE=%d\r\n", idx);
-  else if (mode == 0) snprintf(t, sizeof(t), "ERR=NOFLOW\r\n");
-  else                snprintf(t, sizeof(t), "STOP=%d\r\n", idx);
+  return (uint32_t)(((uint64_t)flow_pulses * 1000000ULL) / cfg.ppl_milli);
+}
+
+static int busy(void)
+{
+  return st == ST_RUN || st == ST_PAUSE || settling || pump_on;
+}
+
+static void send_state(void)
+{
+  static const char *const nm[4] = {"READY", "RUN", "PAUSE", "ALARM"};
+  char t[24];
+  snprintf(t, sizeof(t), "STATE=%s\r\n", nm[(int)st & 3]);
   tx_line(t);
-  tx_line("PUMP=0\r\n");
+}
+
+/* VOL=<przepompowane ml>,<cel ml> */
+static void send_vol(void)
+{
+  char t[40];
+  uint32_t ml = (st == ST_RUN || st == ST_PAUSE || settling || fin_pending) ? cur_ml() : last_ml;
   snprintf(t, sizeof(t), "VOL=%lu,%lu\r\n", (unsigned long)ml, (unsigned long)run_ml);
   tx_line(t);
+}
+
+/* przeplyw w 0,1 l/min z okresu ostatnich impulsow (do 8 impulsow / 2 s) */
+static uint32_t calc_rate_x10(void)
+{
+  uint32_t t[8], newest, oldest, dt, now;
+  uint8_t h, n, i, cnt;
+  __disable_irq();
+  h = ts_head; n = ts_n;
+  for (i = 0; i < 8; i++) t[i] = ts_ms[i];
+  __enable_irq();
+  now = HAL_GetTick();
+  if (n < 2U) return 0;
+  newest = t[h];
+  if ((uint32_t)(now - newest) > 1500U) return 0;
+  oldest = newest; cnt = 1;
+  for (i = 1; i < n; i++) {
+    uint32_t v = t[(uint8_t)(h - i) & 7U];
+    if ((uint32_t)(newest - v) > 2000U) break;
+    oldest = v; cnt++;
+  }
+  dt = newest - oldest;
+  if (cnt < 2U || dt == 0U) return 0;
+  return (uint32_t)((600000000ULL * (uint64_t)(cnt - 1U)) / ((uint64_t)dt * cfg.ppl_milli));
+}
+
+static void begin_settle(void)
+{
+  settling = 1;
+  settle_t0 = HAL_GetTick();
+}
+
+/* rozliczenie dozy po ustaniu wybiegu: Sesja, Razem, zapis do flash */
+static void finalize_run(void)
+{
+  char t[40];
+  uint32_t ml = cur_ml();
+  last_ml = ml;
+  ses_ml += ml;
+  cfg.total_ml += ml;
+  fin_pending = 0;
+  send_vol();
   snprintf(t, sizeof(t), "SES=%lu\r\n", (unsigned long)ses_ml);
   tx_line(t);
   snprintf(t, sizeof(t), "TOT=%lu\r\n", (unsigned long)cfg.total_ml);
@@ -698,34 +749,104 @@ static void run_stop(int mode)
   nv_commit();
 }
 
+static void select_dose(int i)
+{
+  char t[16];
+  cfg.sel = (uint8_t)i;
+  run_ml = (uint32_t)cfg.dose_dl[i] * 100UL;
+  last_ml = 0;
+  snprintf(t, sizeof(t), "SEL=%d\r\n", i);
+  tx_line(t);
+  send_vol();
+}
+
+static void run_start(int i)
+{
+  char t[48];
+  if (st != ST_READY || settling || pump_on || i < 0 || i >= DOSE_COUNT) return;
+  run_idx = (int8_t)i;
+  manual_on = 0;
+  flow_pulses = 0; run_last_cnt = 0; got_pulse = 0; fin_pending = 0; last_ml = 0;
+  run_ml = (uint32_t)cfg.dose_dl[i] * 100UL;
+  run_target = (uint32_t)((((uint64_t)run_ml * cfg.ppl_milli) + 500000ULL) / 1000000ULL);
+  if (run_target == 0) run_target = 1;
+  run_last_pulse_tick = run_last_report = HAL_GetTick();
+  st = ST_RUN;
+  pump_set(1);
+  snprintf(t, sizeof(t), "RUN=%d,%lu\r\n", i, (unsigned long)run_ml);
+  tx_line(t);
+  tx_line("PUMP=1\r\n");
+  send_state();
+}
+
+static void run_pause(void)
+{
+  pump_set(0);
+  st = ST_PAUSE;
+  begin_settle();
+  tx_line("PUMP=0\r\n");
+  send_state();
+  send_vol();
+}
+
+static void run_resume(void)
+{
+  settling = 0;
+  got_pulse = 0;
+  run_last_cnt = flow_pulses;
+  run_last_pulse_tick = run_last_report = HAL_GetTick();
+  st = ST_RUN;
+  pump_set(1);
+  tx_line("PUMP=1\r\n");
+  send_state();
+}
+
+/* mode: 1 = zakonczone, 0 = brak przeplywu (ALARM), 2 = STOP */
+static void end_run(int mode)
+{
+  char t[32];
+  int idx = run_idx;
+  if (pump_on) pump_set(0);
+  fin_pending = 1;
+  st = (mode == 0) ? ST_ALARM : ST_READY;
+  if (!settling) begin_settle();
+  if (mode == 1)      snprintf(t, sizeof(t), "DONE=%d\r\n", idx);
+  else if (mode == 0) snprintf(t, sizeof(t), "ERR=NOFLOW\r\n");
+  else                snprintf(t, sizeof(t), "STOP=%d\r\n", idx);
+  tx_line(t);
+  if (mode == 0) tx_line("ALARM=NOFLOW\r\n");
+  tx_line("PUMP=0\r\n");
+  send_state();
+}
+
 static void btn_event(int i)
 {
-  char t[24];
-  if (i < DOSE_COUNT) {                         /* wybor dozy - tylko gdy nic nie pracuje */
-    if (run_idx < 0 && !pump_on) {
-      cfg.sel = (uint8_t)i;
-      snprintf(t, sizeof(t), "SEL=%d\r\n", i);
-      tx_line(t);
-    }
+  if (i < DOSE_COUNT) {                         /* wybor dozy - tylko w stanie GOTOWA */
+    if (st == ST_READY && !busy()) select_dose(i);
   } else if (i == BTN_START) {
-    if (run_idx < 0 && !pump_on) run_start((int)cfg.sel);   /* pauza dojdzie w etapie 2 */
+    if (st == ST_READY && !busy()) run_start((int)cfg.sel);
+    else if (st == ST_RUN)   run_pause();
+    else if (st == ST_PAUSE) run_resume();
   } else if (i == BTN_STOP) {
-    if (run_idx >= 0) run_stop(2);
+    if (st == ST_RUN || st == ST_PAUSE) end_run(2);
+    else if (st == ST_ALARM) { st = ST_READY; send_state(); send_vol(); }
     else if (pump_on) { pump_set(0); manual_on = 0; tx_line("PUMP=0\r\n"); }
   }
 }
 
 static void app_poll(void)
 {
-  static uint32_t t_btn = 0, t_pl = 0, last_pls = 0xFFFFFFFFU;
+  static uint32_t t_btn = 0, t_pl = 0, t_rep = 0, last_pls = 0xFFFFFFFFU;
   static uint16_t last_mask = 0xFFFFU;
   char t[48];
   uint32_t now = HAL_GetTick();
 
   if (!boot_done && (uint32_t)(now - boot_t0) >= BTN_READY_MS) {
     boot_done = 1;
-    tx_line("STATE=READY\r\n");
+    run_ml = (uint32_t)cfg.dose_dl[cfg.sel] * 100UL;
+    send_state();
     send_cfg();
+    send_vol();
   }
 
   if (now - t_btn >= 5U) {
@@ -743,7 +864,7 @@ static void app_poll(void)
     }
   }
 
-  /* diagnostyka: maska przyciskow i impulsy (jak w wersji testowej) */
+  /* diagnostyka: maska przyciskow i impulsy */
   {
     uint16_t m = 0;
     for (int i = 0; i < NBTN; i++) if (btn_prev[i] == GPIO_PIN_RESET) m |= (uint16_t)(1U << i);
@@ -755,20 +876,42 @@ static void app_poll(void)
     }
   }
 
-  if (run_idx >= 0) {
+  if (st == ST_RUN) {
     uint32_t p = flow_pulses;
-    if (p != run_last_cnt) { run_last_cnt = p; run_last_pulse_tick = now; }
-    if (p >= run_target) run_stop(1);
-    else if (now - run_last_pulse_tick > NOFLOW_MS) run_stop(0);
-    else if (now - run_last_report >= 200U) {
+    if (p != run_last_cnt) { run_last_cnt = p; run_last_pulse_tick = now; got_pulse = 1; }
+    if (p >= run_target) end_run(1);
+    else if ((uint32_t)(now - run_last_pulse_tick) > (got_pulse ? NOFLOW_RUN_MS : NOFLOW_START_MS)) end_run(0);
+    else if ((uint32_t)(now - run_last_report) >= 200U) {
       run_last_report = now;
       snprintf(t, sizeof(t), "FLOW=%lu,%lu\r\n",
                (unsigned long)(((uint64_t)p * 1000000ULL) / cfg.ppl_milli), (unsigned long)run_ml);
       tx_line(t);
+      send_vol();
+      snprintf(t, sizeof(t), "RATE=%lu\r\n", (unsigned long)calc_rate_x10());
+      tx_line(t);
     }
   }
 
-  if (manual_on && (now - manual_t0) > MANUAL_MAX_MS) {
+  if (settling) {                                /* liczenie impulsow z wybiegu pompy */
+    uint32_t lastp = ts_n ? ts_ms[ts_head] : 0U;
+    uint32_t ref = ((int32_t)(lastp - settle_t0) > 0) ? lastp : settle_t0;
+    if ((uint32_t)(now - ref) >= SETTLE_QUIET_MS || (uint32_t)(now - settle_t0) >= SETTLE_MAX_MS) {
+      settling = 0;
+      if (fin_pending) finalize_run();
+    }
+  }
+
+  if (boot_done && (uint32_t)(now - t_rep) >= 1000U) {   /* cykliczna synchronizacja ekranu */
+    t_rep = now;
+    send_state();
+    if (st != ST_RUN) {
+      send_vol();
+      snprintf(t, sizeof(t), "RATE=%lu\r\n", (unsigned long)calc_rate_x10());
+      tx_line(t);
+    }
+  }
+
+  if (manual_on && (uint32_t)(now - manual_t0) > MANUAL_MAX_MS) {
     pump_set(0); manual_on = 0; tx_line("PUMP=0\r\n");
   }
 }
@@ -779,20 +922,26 @@ static void line_cmd(const char *s)
   char t[48];
   if (strcmp(s, "GET") == 0) {
     send_cfg();
+    send_state();
+    send_vol();
   } else if (strncmp(s, "SETD=", 5) == 0) {          /* SETD=<indeks 0..>,<0,1 l> */
     char *e = NULL;
     long i = strtol(s + 5, &e, 10), v = 0;
     if (e && *e == ',') v = strtol(e + 1, &e, 10); else i = -1;
     if (i < 0 || i >= DOSE_COUNT || v < 1 || v > 9999) tx_line("ERR=ARG\r\n");
-    else if (run_idx >= 0 || pump_on) tx_line("ERR=BUSY\r\n");
-    else { cfg.dose_dl[i] = (uint16_t)v; nv_commit(); send_cfg(); }
+    else if (busy()) tx_line("ERR=BUSY\r\n");
+    else {
+      cfg.dose_dl[i] = (uint16_t)v;
+      if (st == ST_READY && i == (long)cfg.sel) { run_ml = (uint32_t)v * 100UL; last_ml = 0; }
+      nv_commit(); send_cfg(); send_vol();
+    }
   } else if (strncmp(s, "SETK=", 5) == 0) {          /* SETK=<imp/l x1000> */
     long v = strtol(s + 5, NULL, 10);
     if (v < 1000L || v > 200000L) tx_line("ERR=ARG\r\n");
-    else if (run_idx >= 0 || pump_on) tx_line("ERR=BUSY\r\n");
+    else if (busy()) tx_line("ERR=BUSY\r\n");
     else { cfg.ppl_milli = (uint32_t)v; nv_commit(); send_cfg(); }
   } else if (strcmp(s, "RTOT") == 0) {
-    if (run_idx >= 0 || pump_on) tx_line("ERR=BUSY\r\n");
+    if (busy()) tx_line("ERR=BUSY\r\n");
     else { cfg.total_ml = 0; nv_commit(); send_cfg(); }
   } else if (strcmp(s, "RSES") == 0) {
     ses_ml = 0; tx_line("SES=0\r\n");
@@ -837,14 +986,17 @@ static void handle_cmd(UART_HandleTypeDef *h, uint8_t c)
 
   case 's': case 'x': case 'q':
 #if ALLOW_MANUAL_PUMP
-    if (c == 's' && run_idx < 0 && boot_done) { pump_set(1); manual_on = 1; manual_t0 = HAL_GetTick(); }
-    if (c == 'x') { if (run_idx >= 0) run_stop(2); else { pump_set(0); manual_on = 0; } }
+    if (c == 's' && st == ST_READY && !busy() && boot_done) { pump_set(1); manual_on = 1; manual_t0 = HAL_GetTick(); }
+    if (c == 'x') {
+      if (st == ST_RUN || st == ST_PAUSE) end_run(2);
+      else { pump_set(0); manual_on = 0; }
+    }
 #endif
     snprintf(tx, sizeof(tx), "PUMP=%d\r\n", pump_on);
     break;
 
   case 'c':
-    if (run_idx < 0) { flow_pulses = 0; snprintf(tx, sizeof(tx), "PLS=0\r\n"); }
+    if (!busy()) { flow_pulses = 0; snprintf(tx, sizeof(tx), "PLS=0\r\n"); }
     else snprintf(tx, sizeof(tx), "ERR=BUSY\r\n");
     break;
 
