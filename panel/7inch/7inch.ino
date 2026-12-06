@@ -3,7 +3,7 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-// VERSIOION BP45
+// VERSIOION BP471
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
@@ -142,6 +142,15 @@ static int      doseN = 4, selDose = 0;
 static uint32_t doseDl[UI_MAXD] = {50, 100, 200, 500, 100, 100};
 static uint32_t volMl = 0, tgtMl = 0, rateX10 = 0, sesMl = 0, totMl = 0;
 static bool     cfgOk = false, linkOk = false;
+static bool     setNoPin = true, setTouchDose = false, setScrBtn = false;
+static int      doseEditIdx = -1;
+static lv_obj_t *btnStartUi = NULL, *btnStopUi = NULL;
+static lv_obj_t *doseBtn[UI_MAXD];
+static void tileCb(lv_event_t *e);
+static void scrStartCb(lv_event_t *e);
+static void scrStopCb(lv_event_t *e);
+static void scrSync();
+static void dosePageRefresh();
 static uint32_t lastRx = 0;
 
 static void fmtDl(char *o, size_t n, uint32_t dl)
@@ -223,11 +232,41 @@ static void uiTiles()
     lv_obj_set_style_bg_color(uiTile[i], lv_color_hex(sel ? 0x2B5A8C : 0x1F2A36), 0);
     lv_obj_set_style_border_width(uiTile[i], sel ? 5 : 2, 0);
     lv_obj_set_style_border_color(uiTile[i], lv_color_hex(sel ? 0xFFFFFF : 0x3A4A5C), 0);
+    if (!lv_obj_has_flag(uiTile[i], LV_OBJ_FLAG_CLICKABLE)) {
+      lv_obj_add_flag(uiTile[i], LV_OBJ_FLAG_CLICKABLE);
+      lv_obj_add_event_cb(uiTile[i], tileCb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
     fmtDl(a, sizeof(a), doseDl[i]);
     snprintf(t, sizeof(t), "%s l", a);
     lv_label_set_text(uiTileLbl[i], t);
     lv_obj_align(uiTileLbl[i], LV_ALIGN_CENTER, 0, 10);
   }
+}
+
+static void tileCb(lv_event_t *e)
+{
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  if (!setTouchDose || uiStateIdx != 0) return;
+  STM32Serial.print("SEL=" + String(i) + "\n");
+}
+
+static void scrStartCb(lv_event_t *e)
+{
+  (void)e;
+  if (uiStateIdx == 0 || uiStateIdx == 1 || uiStateIdx == 2) STM32Serial.print("START\n");
+}
+
+static void scrStopCb(lv_event_t *e)
+{
+  (void)e;
+  if (uiStateIdx == 1 || uiStateIdx == 2 || uiStateIdx == 3) STM32Serial.print("STOP\n");
+}
+
+static void scrSync()
+{
+  if (!btnStartUi || !btnStopUi) return;
+  if (setScrBtn) { lv_obj_clear_flag(btnStartUi, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(btnStopUi, LV_OBJ_FLAG_HIDDEN); }
+  else { lv_obj_add_flag(btnStartUi, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(btnStopUi, LV_OBJ_FLAG_HIDDEN); }
 }
 
 static void uiBuild(lv_obj_t *parent)
@@ -259,6 +298,17 @@ static void uiBuild(lv_obj_t *parent)
     uiTileLbl[i] = uiMkLabel(uiTile[i], &lib_bold_48, 0xFFFFFF, "--", 0, 0);
   }
   uiTiles();
+
+  btnStartUi = lv_btn_create(parent);
+  lv_obj_set_pos(btnStartUi, 650, 110); lv_obj_set_size(btnStartUi, 130, 56);
+  lv_obj_add_event_cb(btnStartUi, scrStartCb, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *ls = lv_label_create(btnStartUi); lv_label_set_text(ls, "START"); lv_obj_center(ls);
+
+  btnStopUi = lv_btn_create(parent);
+  lv_obj_set_pos(btnStopUi, 650, 180); lv_obj_set_size(btnStopUi, 130, 56);
+  lv_obj_add_event_cb(btnStopUi, scrStopCb, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *lx = lv_label_create(btnStopUi); lv_label_set_text(lx, "STOP"); lv_obj_center(lx);
+  scrSync();
 }
 
 static void uiHandleLine(const char *s)
@@ -341,6 +391,395 @@ static void uiLinkCheck()
 }
 /* ===== KONIEC PATCH-ETAP4 ===== */
 
+/* ===== PATCH-ETAP5A: zebatka, PIN, menu ustawien ===== */
+#include <Preferences.h>
+
+#define PIN_MASTER   "7391"      /* awaryjny kod - zawsze wpuszcza do ustawien */
+#define SET_IDLE_MS  60000UL     /* powrot z ustawien po bezczynnosci */
+#define FW_ESP_TXT   "Ekran: etap 5A"
+
+enum { PG_MENU = 0, PG_PIN, PG_PASS, PG_DOSE, PG_SW, PG_COUNT };
+
+static Preferences prefs;
+static String   setPin = "1234";
+static bool     setOpen = false;
+static int      setCur = PG_MENU;
+static uint32_t setLastAct = 0, toastT0 = 0;
+static lv_obj_t *gearBtn = NULL, *setRoot = NULL, *setTitle = NULL, *setBackLbl = NULL, *setToast = NULL;
+static lv_obj_t *setPage[PG_COUNT];
+static lv_obj_t *swNoPin = NULL, *swTouch = NULL, *swScr = NULL;
+static lv_obj_t *pinMsg = NULL, *pinDots = NULL;
+static String   pinBuf = "", pinNew = "";
+static int      pinModeUi = 0;   /* 0 = weryfikacja, 1 = nowy PIN, 2 = powtorz nowy */
+
+static void setLoad()
+{
+  prefs.begin("dozownik", false);
+  setPin       = String(prefs.getString("pin", "1234").c_str());
+  setNoPin     = prefs.getBool("nopin", true);
+  setTouchDose = prefs.getBool("tdose", false);
+  setScrBtn    = prefs.getBool("sbtn", false);
+  if (setPin.length() != 4) setPin = "1234";
+}
+
+static void setToastShow(const char *t)
+{
+  if (!setToast) return;
+  lv_label_set_text(setToast, t);
+  lv_obj_clear_flag(setToast, LV_OBJ_FLAG_HIDDEN);
+  toastT0 = millis();
+}
+
+static void setSyncOne(lv_obj_t *sw, bool on)
+{
+  if (!sw) return;
+  if (on) lv_obj_add_state(sw, LV_STATE_CHECKED);
+  else    lv_obj_clear_state(sw, LV_STATE_CHECKED);
+}
+
+static void setShow(int pg)
+{
+  static const char *const tt[PG_COUNT] = {"USTAWIENIA", "PODAJ PIN", "HASŁO", "DOZY", "PRZEŁĄCZNIKI"};
+  if (!setRoot) return;
+  for (int i = 0; i < PG_COUNT; i++) lv_obj_add_flag(setPage[i], LV_OBJ_FLAG_HIDDEN);
+  lv_obj_clear_flag(setPage[pg], LV_OBJ_FLAG_HIDDEN);
+  lv_label_set_text(setTitle, tt[pg]);
+  lv_label_set_text(setBackLbl, pg == PG_MENU ? "ZAMKNIJ" : "WSTECZ");
+  lv_obj_center(setBackLbl);
+  setCur = pg;
+  setLastAct = millis();
+  setSyncOne(swNoPin, setNoPin);
+  setSyncOne(swTouch, setTouchDose);
+  setSyncOne(swScr, setScrBtn);
+}
+
+static void setClose()
+{
+  if (setRoot) { lv_obj_del_async(setRoot); setRoot = NULL; }
+  setTitle = NULL; setBackLbl = NULL; setToast = NULL; pinMsg = NULL; pinDots = NULL;
+  swNoPin = NULL; swTouch = NULL; swScr = NULL;
+  setOpen = false;
+  pinBuf = ""; pinNew = "";
+}
+
+static void pinDraw()
+{
+  char t[12];
+  for (int i = 0; i < 4; i++) { t[2 * i] = (i < (int)pinBuf.length()) ? '*' : '-'; t[2 * i + 1] = ' '; }
+  t[8] = '\0';
+  if (pinDots) lv_label_set_text(pinDots, t);
+}
+
+static void pinStart(int mode)
+{
+  char tt[40];
+  pinModeUi = mode;
+  pinBuf = "";
+  if (mode == 1) pinNew = "";
+  setShow(PG_PIN);
+  if (mode == 3) {
+    snprintf(tt, sizeof(tt), "DOZA %d", doseEditIdx + 1);
+    lv_label_set_text(setTitle, tt);
+    lv_label_set_text(pinMsg, "Podaj 0,1 l (1..9999)");
+  } else {
+    lv_label_set_text(setTitle, mode == 0 ? "PODAJ PIN" : "NOWY PIN");
+    lv_label_set_text(pinMsg, mode == 0 ? "Wpisz 4 cyfry" : (mode == 1 ? "Wpisz nowy PIN" : "Powtórz nowy PIN"));
+  }
+  pinDraw();
+}
+
+static void pinDone()
+{
+  if (pinModeUi == 0) {
+    if (strcmp(pinBuf.c_str(), setPin.c_str()) == 0 || strcmp(pinBuf.c_str(), PIN_MASTER) == 0) {
+      pinBuf = "";
+      pinDraw();
+      setShow(PG_MENU);
+      return;
+    }
+    lv_label_set_text(pinMsg, "Błędny PIN");
+  } else if (pinModeUi == 3) {
+    long v = pinBuf.toInt();
+    if (v >= 1 && v <= 9999) {
+      STM32Serial.print("SETD=" + String(doseEditIdx) + "," + String(v) + "\n");
+      doseDl[doseEditIdx] = (uint32_t)v;
+      uiTiles(); dosePageRefresh();
+      setShow(PG_DOSE);
+      setToastShow("Doza zapisana");
+      return;
+    }
+    lv_label_set_text(pinMsg, "Zła wartość");
+  } else if (pinModeUi == 1) {
+    pinNew = pinBuf;
+    pinModeUi = 2;
+    lv_label_set_text(pinMsg, "Powtórz nowy PIN");
+  } else {
+    if (strcmp(pinBuf.c_str(), pinNew.c_str()) == 0) {
+      setPin = pinNew;
+      prefs.putString("pin", setPin);
+      pinBuf = "";
+      pinDraw();
+      setShow(PG_PASS);
+      setToastShow("PIN zmieniony");
+      return;
+    }
+    pinModeUi = 1;
+    lv_label_set_text(pinMsg, "PIN się różni. Od nowa");
+  }
+  pinBuf = "";
+  pinDraw();
+}
+
+static void pinKeyCb(lv_event_t *e)
+{
+  int k = (int)(intptr_t)lv_event_get_user_data(e);
+  setLastAct = millis();
+  if (k == 10) { if (pinBuf.length()) pinBuf = pinBuf.substring(0, pinBuf.length() - 1); }
+  else if (k == 11) pinBuf = "";
+  else if (pinBuf.length() < 4) pinBuf += (char)('0' + k);
+  pinDraw();
+  if (pinBuf.length() == 4) pinDone();
+}
+
+static void setBackCb(lv_event_t *e)
+{
+  (void)e;
+  setLastAct = millis();
+  if (setCur == PG_MENU) setClose();
+  else if (setCur == PG_DOSE) setShow(PG_MENU);
+  else if (setCur == PG_PIN) {
+    if (pinModeUi == 0) setClose();
+    else if (pinModeUi == 3) { doseEditIdx = -1; setShow(PG_DOSE); }
+    else setShow(PG_PASS);
+  }
+  else setShow(PG_MENU);
+}
+
+static void setMenuCb(lv_event_t *e)
+{
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  setLastAct = millis();
+  if (i == 0) { dosePageRefresh(); setShow(PG_DOSE); }
+  else if (i == 3) { STM32Serial.print("RSES\n"); setToastShow("Sesja wyzerowana"); }
+  else if (i == 4) { STM32Serial.print("RTOT\n"); setToastShow("Razem wyzerowane"); }
+  else if (i == 5) setShow(PG_SW);
+  else if (i == 6) setShow(PG_PASS);
+  else if (i == 7) setToastShow(FW_ESP_TXT);
+  else setToastShow("Ta opcja będzie w następnym etapie");
+}
+
+static void passChangeCb(lv_event_t *e)
+{
+  (void)e;
+  setLastAct = millis();
+  pinStart(1);
+}
+
+static void setSwCb(lv_event_t *e)
+{
+  int id = (int)(intptr_t)lv_event_get_user_data(e);
+  bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+  setLastAct = millis();
+  if (id == 0)      { setNoPin = on;     prefs.putBool("nopin", on); }
+  else if (id == 1) { setTouchDose = on; prefs.putBool("tdose", on); }
+  else if (id == 2) { setScrBtn = on;    prefs.putBool("sbtn", on); }
+}
+
+static void doseSelCb(lv_event_t *e)
+{
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  if (i < 0 || i >= doseN) return;
+  doseEditIdx = i;
+  pinStart(3);
+}
+
+static void dosePageRefresh()
+{
+  char a[16], tt[24];
+  for (int i = 0; i < UI_MAXD; i++) {
+    if (!doseBtn[i]) continue;
+    if (i >= doseN) { lv_obj_add_flag(doseBtn[i], LV_OBJ_FLAG_HIDDEN); continue; }
+    lv_obj_clear_flag(doseBtn[i], LV_OBJ_FLAG_HIDDEN);
+    fmtDl(a, sizeof(a), doseDl[i]);
+    snprintf(tt, sizeof(tt), "%s l", a);
+    lv_label_set_text((lv_obj_t *)lv_obj_get_child(doseBtn[i], 0), tt);
+  }
+}
+
+static lv_obj_t *setMkBtn(lv_obj_t *p, const char *txt, const lv_font_t *f, int x, int y, int w, int h, void (*cb)(lv_event_t *), void *ud)
+{
+  lv_obj_t *b = lv_btn_create(p);
+  lv_obj_set_pos(b, x, y);
+  lv_obj_set_size(b, w, h);
+  lv_obj_set_style_radius(b, 12, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x2B3A4D), 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x4A6A90), LV_STATE_PRESSED);
+  lv_obj_set_style_shadow_width(b, 0, 0);
+  lv_obj_t *l = lv_label_create(b);
+  lv_obj_set_style_text_font(l, f, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(0xFFFFFF), 0);
+  lv_label_set_text(l, txt);
+  lv_obj_center(l);
+  if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+  return b;
+}
+
+static lv_obj_t *setMkPage(lv_obj_t *root)
+{
+  lv_obj_t *p = lv_obj_create(root);
+  lv_obj_remove_style_all(p);
+  lv_obj_set_size(p, 800, 408);
+  lv_obj_set_pos(p, 0, 72);
+  lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
+  return p;
+}
+
+static lv_obj_t *setMkSwitch(lv_obj_t *page, int x, int y, int id)
+{
+  lv_obj_t *sw = lv_switch_create(page);
+  lv_obj_set_size(sw, 100, 50);
+  lv_obj_set_pos(sw, x, y);
+  lv_obj_add_event_cb(sw, setSwCb, LV_EVENT_VALUE_CHANGED, (void *)(intptr_t)id);
+  return sw;
+}
+
+static void setRootBuild()
+{
+  static const char *const mn[8] = {"Dozy", "Przepływomierz", "Kompensacja wybiegu", "Kasuj SESJĘ",
+                                    "Kasuj RAZEM", "Przełączniki", "Hasło", "Wersja"};
+  static const char *const kt[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "<", "0", "C"};
+  static const int kv[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11};
+
+  setRoot = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(setRoot);
+  lv_obj_set_size(setRoot, 800, 480);
+  lv_obj_set_pos(setRoot, 0, 0);
+  lv_obj_set_style_bg_opa(setRoot, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(setRoot, lv_color_hex(0x101820), 0);
+  lv_obj_clear_flag(setRoot, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *bar = lv_obj_create(setRoot);
+  lv_obj_remove_style_all(bar);
+  lv_obj_set_size(bar, 800, 72);
+  lv_obj_set_pos(bar, 0, 0);
+  lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(bar, lv_color_hex(0x1F2A36), 0);
+  lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+
+  setTitle = uiMkLabel(bar, &lib_bold_48, 0xFFFFFF, "USTAWIENIA", 20, 8);
+  lv_obj_t *bb = setMkBtn(bar, "ZAMKNIJ", &lib_bold_32, 590, 8, 190, 56, setBackCb, NULL);
+  setBackLbl = (lv_obj_t *)lv_obj_get_child(bb, 0);
+
+  for (int i = 0; i < PG_COUNT; i++) setPage[i] = setMkPage(setRoot);
+
+  for (int i = 0; i < 8; i++)
+    setMkBtn(setPage[PG_MENU], mn[i], &lib_bold_32, 20 + (i % 2) * 390, 8 + (i / 2) * 86, 370, 76,
+             setMenuCb, (void *)(intptr_t)i);
+
+  for (int i = 0; i < UI_MAXD; i++)
+    doseBtn[i] = setMkBtn(setPage[PG_DOSE], "--", &lib_bold_48, 20 + (i % 3) * 260, 20 + (i / 3) * 170, 240, 150,
+                          doseSelCb, (void *)(intptr_t)i);
+
+  pinMsg = uiMkLabel(setPage[PG_PIN], &lib_bold_32, 0x9FD3FF, "Wpisz 4 cyfry", 0, 0);
+  lv_obj_align(pinMsg, LV_ALIGN_TOP_MID, 0, 4);
+  pinDots = uiMkLabel(setPage[PG_PIN], &lib_bold_48, 0xFFFFFF, "- - - - ", 0, 0);
+  lv_obj_align(pinDots, LV_ALIGN_TOP_MID, 0, 46);
+  for (int i = 0; i < 12; i++)
+    setMkBtn(setPage[PG_PIN], kt[i], &lib_bold_48, 195 + (i % 3) * 140, 108 + (i / 3) * 72, 130, 64,
+             pinKeyCb, (void *)(intptr_t)kv[i]);
+
+  setMkBtn(setPage[PG_PASS], "Zmień PIN", &lib_bold_32, 20, 12, 370, 76, passChangeCb, NULL);
+  uiMkLabel(setPage[PG_PASS], &lib_bold_32, 0xFFFFFF, "Wejście bez hasła", 20, 128);
+  swNoPin = setMkSwitch(setPage[PG_PASS], 680, 120, 0);
+  uiMkLabel(setPage[PG_PASS], &lib_bold_20, 0xB0BEC5, "Po wyłączeniu ustawienia wymagają PIN-u. Domyślny PIN: 1234.", 20, 190);
+
+  uiMkLabel(setPage[PG_SW], &lib_bold_32, 0xFFFFFF, "Dotyk na kafelkach dóz", 20, 28);
+  swTouch = setMkSwitch(setPage[PG_SW], 680, 20, 1);
+  uiMkLabel(setPage[PG_SW], &lib_bold_32, 0xFFFFFF, "Ekranowe START / STOP", 20, 108);
+  swScr = setMkSwitch(setPage[PG_SW], 680, 100, 2);
+  uiMkLabel(setPage[PG_SW], &lib_bold_20, 0xB0BEC5, "Działanie tych funkcji zostanie dodane w następnym etapie.", 20, 190);
+
+  setToast = uiMkLabel(setRoot, &lib_bold_32, 0xF2B600, "", 0, 0);
+  lv_obj_align(setToast, LV_ALIGN_BOTTOM_MID, 0, -8);
+  lv_obj_add_flag(setToast, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void setRootOpen()
+{
+  if (setRoot) return;
+  setRootBuild();
+  setOpen = true;
+  setLastAct = millis();
+  if (setNoPin) setShow(PG_MENU); else pinStart(0);
+}
+
+static void gearCb(lv_event_t *e)
+{
+  (void)e;
+  if (uiStateIdx != 0 || setRoot) return;   /* tylko w stanie GOTOWA */
+  setRootOpen();
+}
+
+static void gearBuild(lv_obj_t *parent)
+{
+  static lv_point_t gp[8][2];
+  gearBtn = lv_obj_create(parent);
+  lv_obj_remove_style_all(gearBtn);
+  lv_obj_set_size(gearBtn, 64, 64);
+  lv_obj_set_pos(gearBtn, 730, 4);
+  lv_obj_clear_flag(gearBtn, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(gearBtn, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(gearBtn, gearCb, LV_EVENT_CLICKED, NULL);
+
+  for (int k = 0; k < 8; k++) {
+    float a = k * (float)M_PI / 4.0f;
+    gp[k][0].x = (lv_coord_t)(32 + 14 * cosf(a));
+    gp[k][0].y = (lv_coord_t)(32 + 14 * sinf(a));
+    gp[k][1].x = (lv_coord_t)(32 + 25 * cosf(a));
+    gp[k][1].y = (lv_coord_t)(32 + 25 * sinf(a));
+    lv_obj_t *l = lv_line_create(gearBtn);
+    lv_line_set_points(l, gp[k], 2);
+    lv_obj_set_style_line_width(l, 9, 0);
+    lv_obj_set_style_line_color(l, lv_color_hex(0x101820), 0);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+  }
+  lv_obj_t *ring = lv_obj_create(gearBtn);
+  lv_obj_remove_style_all(ring);
+  lv_obj_set_size(ring, 38, 38);
+  lv_obj_center(ring);
+  lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(ring, 9, 0);
+  lv_obj_set_style_border_color(ring, lv_color_hex(0x101820), 0);
+  lv_obj_clear_flag(ring, LV_OBJ_FLAG_CLICKABLE);
+}
+
+static void setTick(lv_timer_t *t)
+{
+  static int lastReady = -1;
+  (void)t;
+  scrSync();
+  bool ready = (uiStateIdx == 0);
+  if ((int)ready != lastReady) {
+    lastReady = (int)ready;
+    lv_obj_set_style_opa(gearBtn, ready ? LV_OPA_COVER : LV_OPA_30, 0);
+  }
+  if (!setRoot) return;
+  if (!ready || (uint32_t)(millis() - setLastAct) > SET_IDLE_MS) { setClose(); return; }
+  if (setToast && !lv_obj_has_flag(setToast, LV_OBJ_FLAG_HIDDEN) && (uint32_t)(millis() - toastT0) > 2500UL)
+    lv_obj_add_flag(setToast, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void setBuild(lv_obj_t *parent)
+{
+  setLoad();
+  gearBuild(parent);
+  lv_timer_create(setTick, 200, NULL);
+}
+/* ===== PATCH-ETAP5B ===== */
+/* ===== KONIEC PATCH-ETAP5A ===== */
+
 void setup()
 {
     Serial.begin(115200);
@@ -363,6 +802,8 @@ void setup()
     rotorCreate(lv_layer_top());
 
     uiBuild(lv_layer_top());
+
+    setBuild(lv_layer_top());
 
     lvgl_port_unlock();
 

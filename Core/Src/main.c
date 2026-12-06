@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP45
+  * BP4701
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -570,6 +570,7 @@ static void nv_sanitize(void)
     if (cfg.dose_dl[i] < 1 || cfg.dose_dl[i] > 9999) cfg.dose_dl[i] = 100;
   if (cfg.ppl_milli < 1000UL || cfg.ppl_milli > 200000UL) cfg.ppl_milli = PPL_DEFAULT_MILLI;
   if (cfg.sel >= DOSE_COUNT) cfg.sel = 0;
+  if ((cfg.spare & 0x7FFFU) > 32767U) cfg.spare = (uint16_t)(cfg.spare & 0x8000U);
 }
 
 static void nv_load(void)
@@ -628,6 +629,14 @@ static void send_cfg(void)
   tx_line(t);
 }
 
+static void send_cmp(void)
+{
+  char t[32];
+  snprintf(t, sizeof(t), "CMP=%lu,%d\r\n",
+           (unsigned long)(cfg.spare & 0x7FFFU), (int)((cfg.spare & 0x8000U) ? 1 : 0));
+  tx_line(t);
+}
+
 /* ================= aplikacja ================= */
 static void app_init(void)
 {
@@ -674,6 +683,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t pin)
   }
 }
 
+/* PATCH-ETAP6B */
+/* PATCH-ETAP5B */
 /* PATCH-ETAP2 FUNCS */
 static uint32_t cur_ml(void)
 {
@@ -740,6 +751,13 @@ static void finalize_run(void)
   last_ml = ml;
   ses_ml += ml;
   cfg.total_ml += ml;
+  if (cfg.spare & 0x8000U) {
+    uint32_t over = (ml > run_ml) ? (ml - run_ml) : 0;
+    uint32_t avg = cfg.spare & 0x7FFFU;
+    avg = (avg == 0) ? over : (uint32_t)(((uint64_t)avg * 3 + over) / 4);
+    if (avg > 32767U) avg = 32767U;
+    cfg.spare = (uint16_t)(0x8000U | avg);
+  }
   fin_pending = 0;
   send_vol();
   snprintf(t, sizeof(t), "SES=%lu\r\n", (unsigned long)ses_ml);
@@ -770,6 +788,12 @@ static void run_start(int i)
   run_ml = (uint32_t)cfg.dose_dl[i] * 100UL;
   run_target = (uint32_t)((((uint64_t)run_ml * cfg.ppl_milli) + 500000ULL) / 1000000ULL);
   if (run_target == 0) run_target = 1;
+  if (cfg.spare & 0x8000U) {
+    uint32_t over = cfg.spare & 0x7FFFU;
+    uint32_t cut = (uint32_t)(((uint64_t)over * cfg.ppl_milli) / 1000000ULL);
+    if (cut >= run_target) run_target = 1;
+    else run_target -= cut;
+  }
   run_last_pulse_tick = run_last_report = HAL_GetTick();
   st = ST_RUN;
   pump_set(1);
@@ -847,6 +871,7 @@ static void app_poll(void)
     send_state();
     send_cfg();
     send_vol();
+    send_cmp();
   }
 
   if (now - t_btn >= 5U) {
@@ -924,6 +949,7 @@ static void line_cmd(const char *s)
     send_cfg();
     send_state();
     send_vol();
+    send_cmp();
   } else if (strncmp(s, "SETD=", 5) == 0) {          /* SETD=<indeks 0..>,<0,1 l> */
     char *e = NULL;
     long i = strtol(s + 5, &e, 10), v = 0;
@@ -945,6 +971,25 @@ static void line_cmd(const char *s)
     else { cfg.total_ml = 0; nv_commit(); send_cfg(); }
   } else if (strcmp(s, "RSES") == 0) {
     ses_ml = 0; tx_line("SES=0\r\n");
+  } else if (strncmp(s, "SEL=", 4) == 0) {
+    long i = strtol(s + 4, NULL, 10);
+    if (i < 0 || i >= DOSE_COUNT) tx_line("ERR=ARG\r\n");
+    else if (busy()) tx_line("ERR=BUSY\r\n");
+    else select_dose((int)i);
+  } else if (strcmp(s, "START") == 0) {
+    if (st == ST_READY && !busy()) run_start((int)cfg.sel);
+    else if (st == ST_RUN) run_pause();
+    else if (st == ST_PAUSE) run_resume();
+  } else if (strcmp(s, "STOP") == 0) {
+    if (st == ST_RUN || st == ST_PAUSE) end_run(2);
+    else if (st == ST_ALARM) { st = ST_READY; send_state(); send_vol(); }
+  } else if (strncmp(s, "CMPEN=", 6) == 0) {
+    int on = atoi(s + 6);
+    if (on) cfg.spare |= 0x8000U; else cfg.spare &= (uint16_t)~0x8000U;
+    nv_commit(); send_cmp();
+  } else if (strcmp(s, "CMP0") == 0) {
+    cfg.spare = (uint16_t)(cfg.spare & 0x8000U);
+    nv_commit(); send_cmp();
   } else if (strcmp(s, "NV") == 0) {
     int pg = 0, sl = 0;
     int f = nv_find_best(&pg, &sl);
