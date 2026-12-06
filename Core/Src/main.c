@@ -765,6 +765,7 @@ static void finalize_run(void)
   snprintf(t, sizeof(t), "TOT=%lu\r\n", (unsigned long)cfg.total_ml);
   tx_line(t);
   nv_commit();
+  send_cmp();
 }
 
 static void select_dose(int i)
