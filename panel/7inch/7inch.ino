@@ -152,6 +152,10 @@ static void scrStopCb(lv_event_t *e);
 static void scrSync();
 static void dosePageRefresh();
 static uint32_t lastRx = 0;
+static lv_obj_t *cmpValLbl = NULL;
+static lv_obj_t *swCmpAuto = NULL;
+static uint32_t cmpMl = 0;
+static bool cmpAuto = false;
 
 static void fmtDl(char *o, size_t n, uint32_t dl)
 {
@@ -343,7 +347,28 @@ static void uiHandleLine(const char *s)
   } else if (!strncmp(s, "TOT=", 4)) {
     totMl = strtoul(s + 4, NULL, 10);
     uiTotSet();
-  } else if (!strncmp(s, "CFG=", 4)) {
+  } else if (!strncmp(s, "CMP=", 4)) {
+    char* p = (char*)s + 4;
+    char* e2 = NULL;
+    unsigned long v = strtoul(p, &e2, 10);
+    if (e2 && *e2 == ',') {
+      int en = atoi(e2 + 1);
+      char* e3 = strchr(e2 + 1, ',');
+      int au = e3 ? atoi(e3 + 1) : 0;
+      cmpMl = v;
+      cmpAuto = (au != 0);
+      if (cmpValLbl) {
+        char t[24];
+        snprintf(t, sizeof(t), "%lu ml", cmpMl);
+        lv_label_set_text(cmpValLbl, t);
+      }
+      if (swCmpAuto) {
+        if (cmpAuto) lv_obj_add_state(swCmpAuto, LV_STATE_CHECKED);
+        else lv_obj_clear_state(swCmpAuto, LV_STATE_CHECKED);
+      }
+    }
+  }
+  else if (!strncmp(s, "CFG=", 4)) {
     /* CFG=<n>;<d0>,<d1>,..;<sel>;<imp/l x1000>;<razem ml>;<nv ok> */
     const char *p = s + 4;
     long n = strtol(p, &e, 10);
@@ -398,7 +423,7 @@ static void uiLinkCheck()
 #define SET_IDLE_MS  60000UL     /* powrot z ustawien po bezczynnosci */
 #define FW_ESP_TXT   "Ekran: etap 5A"
 
-enum { PG_MENU = 0, PG_PIN, PG_PASS, PG_DOSE, PG_SW, PG_COUNT };
+enum { PG_MENU = 0, PG_PIN, PG_PASS, PG_DOSE, PG_SW, PG_CMP, PG_COUNT };
 
 static Preferences prefs;
 static String   setPin = "1234";
@@ -439,7 +464,7 @@ static void setSyncOne(lv_obj_t *sw, bool on)
 
 static void setShow(int pg)
 {
-  static const char *const tt[PG_COUNT] = {"USTAWIENIA", "PODAJ PIN", "HASŁO", "DOZY", "PRZEŁĄCZNIKI"};
+  static const char *const tt[PG_COUNT] = {"USTAWIENIA", "PODAJ PIN", "HASŁO", "DOZY", "PRZEŁĄCZNIKI", "KOMPENSACJA"};
   if (!setRoot) return;
   for (int i = 0; i < PG_COUNT; i++) lv_obj_add_flag(setPage[i], LV_OBJ_FLAG_HIDDEN);
   lv_obj_clear_flag(setPage[pg], LV_OBJ_FLAG_HIDDEN);
@@ -450,7 +475,7 @@ static void setShow(int pg)
   setLastAct = millis();
   setSyncOne(swNoPin, setNoPin);
   setSyncOne(swTouch, setTouchDose);
-  setSyncOne(swScr, setScrBtn);
+  setSyncOne(swScr, setScrBtn); setSyncOne(swCmpAuto, cmpAuto);
 }
 
 static void setClose()
@@ -564,8 +589,7 @@ static void setMenuCb(lv_event_t *e)
   else if (i == 4) { STM32Serial.print("RTOT\n"); setToastShow("Razem wyzerowane"); }
   else if (i == 5) setShow(PG_SW);
   else if (i == 6) setShow(PG_PASS);
-  else if (i == 7) setToastShow(FW_ESP_TXT);
-  else setToastShow("Ta opcja będzie w następnym etapie");
+  else if (i == 7) setToastShow(FW_ESP_TXT); else if (i == 2) setShow(PG_CMP); else setToastShow("Ta opcja będzie w następnym etapie");
 }
 
 static void passChangeCb(lv_event_t *e)
@@ -644,6 +668,43 @@ static lv_obj_t *setMkSwitch(lv_obj_t *page, int x, int y, int id)
   return sw;
 }
 
+static void cmpAdjustCb(lv_event_t* e) {
+  int d = (int)(intptr_t)lv_event_get_user_data(e);
+  long v = (long)cmpMl + d;
+  if (v < 0) v = 0;
+  if (v > 16383) v = 16383;
+  char cmd[24];
+  snprintf(cmd, sizeof(cmd), "SETCMP=%ld\n", v);
+
+  STM32Serial.write(cmd);
+  setToastShow(cmd);
+}
+
+static void cmpAutoCb(lv_event_t* e) {
+  bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+  STM32Serial.write(on ? "CMPAUTO=1" : "CMPAUTO=0\n");
+}
+
+static void cmpPageBuild() {
+  lv_obj_t* p = setPage[PG_CMP];
+  uiMkLabel(p, &lib_bold_32, 0xFFFFFF, "Korekta wybiegu", 20, 20);
+
+  char t[24];
+  snprintf(t, sizeof(t), "%lu ml", cmpMl);
+  cmpValLbl = uiMkLabel(p, &lib_bold_48, 0x9FD3FF, t, 20, 90);
+  //cmpValLbl = uiMkLabel(p, &lib_bold_48, 0x9FD3FF, "0 ml", 20, 90);
+  setMkBtn(p, "-100", &lib_bold_32, 20, 200, 160, 80, cmpAdjustCb, (void*)(intptr_t)-100);
+  setMkBtn(p, "-10",  &lib_bold_32, 200, 200, 160, 80, cmpAdjustCb, (void*)(intptr_t)-10);
+  setMkBtn(p, "+10",  &lib_bold_32, 380, 200, 160, 80, cmpAdjustCb, (void*)(intptr_t)+10);
+  setMkBtn(p, "+100", &lib_bold_32, 560, 200, 160, 80, cmpAdjustCb, (void*)(intptr_t)+100);
+  uiMkLabel(p, &lib_bold_32, 0xFFFFFF, "AUTO", 20, 330);
+  swCmpAuto = lv_switch_create(p);
+  lv_obj_set_size(swCmpAuto, 100, 50);
+  lv_obj_set_pos(swCmpAuto, 680, 320);
+  lv_obj_add_event_cb(swCmpAuto, cmpAutoCb, LV_EVENT_VALUE_CHANGED, NULL);
+  STM32Serial.print("GET\n");
+}
+
 static void setRootBuild()
 {
   static const char *const mn[8] = {"Dozy", "Przepływomierz", "Kompensacja wybiegu", "Kasuj SESJĘ",
@@ -671,7 +732,7 @@ static void setRootBuild()
   lv_obj_t *bb = setMkBtn(bar, "ZAMKNIJ", &lib_bold_32, 590, 8, 190, 56, setBackCb, NULL);
   setBackLbl = (lv_obj_t *)lv_obj_get_child(bb, 0);
 
-  for (int i = 0; i < PG_COUNT; i++) setPage[i] = setMkPage(setRoot);
+  for (int i = 0; i < PG_COUNT; i++) setPage[i] = setMkPage(setRoot); cmpPageBuild();
 
   for (int i = 0; i < 8; i++)
     setMkBtn(setPage[PG_MENU], mn[i], &lib_bold_32, 20 + (i % 2) * 390, 8 + (i / 2) * 86, 370, 76,
