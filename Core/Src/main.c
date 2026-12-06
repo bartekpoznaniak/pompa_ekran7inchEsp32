@@ -570,7 +570,7 @@ static void nv_sanitize(void)
     if (cfg.dose_dl[i] < 1 || cfg.dose_dl[i] > 9999) cfg.dose_dl[i] = 100;
   if (cfg.ppl_milli < 1000UL || cfg.ppl_milli > 200000UL) cfg.ppl_milli = PPL_DEFAULT_MILLI;
   if (cfg.sel >= DOSE_COUNT) cfg.sel = 0;
-  if ((cfg.spare & 0x7FFFU) > 32767U) cfg.spare = (uint16_t)(cfg.spare & 0x8000U);
+  if ((cfg.spare & 0x3FFFU) > 16383U) cfg.spare = (uint16_t)(cfg.spare & 0xC000U);
 }
 
 static void nv_load(void)
@@ -631,9 +631,11 @@ static void send_cfg(void)
 
 static void send_cmp(void)
 {
-  char t[32];
-  snprintf(t, sizeof(t), "CMP=%lu,%d\r\n",
-           (unsigned long)(cfg.spare & 0x7FFFU), (int)((cfg.spare & 0x8000U) ? 1 : 0));
+  char t[40];
+  snprintf(t, sizeof(t), "CMP=%lu,%d,%d\r\n",
+           (unsigned long)(cfg.spare & 0x3FFFU),
+           (int)((cfg.spare & 0x8000U) ? 1 : 0),
+           (int)((cfg.spare & 0x4000U) ? 1 : 0));
   tx_line(t);
 }
 
@@ -751,7 +753,7 @@ static void finalize_run(void)
   last_ml = ml;
   ses_ml += ml;
   cfg.total_ml += ml;
-  if (cfg.spare & 0x8000U) {
+  if ((cfg.spare & 0xC000U) == 0xC000U) {
     uint32_t over = (ml > run_ml) ? (ml - run_ml) : 0;
     uint32_t avg = cfg.spare & 0x7FFFU;
     avg = (avg == 0) ? over : (uint32_t)(((uint64_t)avg * 3 + over) / 4);
@@ -790,7 +792,7 @@ static void run_start(int i)
   run_target = (uint32_t)((((uint64_t)run_ml * cfg.ppl_milli) + 500000ULL) / 1000000ULL);
   if (run_target == 0) run_target = 1;
   if (cfg.spare & 0x8000U) {
-    uint32_t over = cfg.spare & 0x7FFFU;
+    uint32_t over = cfg.spare & 0x3FFFU;
     uint32_t cut = (uint32_t)(((uint64_t)over * cfg.ppl_milli) / 1000000ULL);
     if (cut >= run_target) run_target = 1;
     else run_target -= cut;
@@ -990,6 +992,19 @@ static void line_cmd(const char *s)
     nv_commit(); send_cmp();
   } else if (strcmp(s, "CMP0") == 0) {
     cfg.spare = (uint16_t)(cfg.spare & 0x8000U);
+    nv_commit(); send_cmp();
+  } else if (strncmp(s, "SETCMP=", 7) == 0) {
+    long v = strtol(s + 7, NULL, 10);
+    if (v < 0 || v > 16383) tx_line("ERR=ARG\r\n");
+    else if (busy()) tx_line("ERR=BUSY\r\n");
+    else {
+      cfg.spare = (uint16_t)((cfg.spare & 0xC000U) | (uint16_t)v);
+      cfg.spare = (uint16_t)(cfg.spare & ~0x4000U);   /* recznie */
+      nv_commit(); send_cmp();
+    }
+  } else if (strncmp(s, "CMPAUTO=", 8) == 0) {
+    int on = atoi(s + 8);
+    if (on) cfg.spare |= 0x4000U; else cfg.spare &= (uint16_t)~0x4000U;
     nv_commit(); send_cmp();
   } else if (strcmp(s, "NV") == 0) {
     int pg = 0, sl = 0;
