@@ -232,14 +232,11 @@ static void uiTiles()
     bool sel = (i == selDose);
     lv_obj_clear_flag(uiTile[i], LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_size(uiTile[i], w, 110);
-    lv_obj_set_pos(uiTile[i], 20 + i * (w + gap), 350);
+    lv_obj_set_pos(uiTile[i], 20 + i * (w + gap), 350); //bylo 350
     lv_obj_set_style_bg_color(uiTile[i], lv_color_hex(sel ? 0x2B5A8C : 0x1F2A36), 0);
     lv_obj_set_style_border_width(uiTile[i], sel ? 5 : 2, 0);
     lv_obj_set_style_border_color(uiTile[i], lv_color_hex(sel ? 0xFFFFFF : 0x3A4A5C), 0);
-    if (!lv_obj_has_flag(uiTile[i], LV_OBJ_FLAG_CLICKABLE)) {
-      lv_obj_add_flag(uiTile[i], LV_OBJ_FLAG_CLICKABLE);
-      lv_obj_add_event_cb(uiTile[i], tileCb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-    }
+
     fmtDl(a, sizeof(a), doseDl[i]);
     snprintf(t, sizeof(t), "%s l", a);
     lv_label_set_text(uiTileLbl[i], t);
@@ -250,9 +247,12 @@ static void uiTiles()
 static void tileCb(lv_event_t *e)
 {
   int i = (int)(intptr_t)lv_event_get_user_data(e);
+  // lv_obj_set_style_bg_color(uiTile[i], lv_color_hex(0xFF0000), 0);
   if (!setTouchDose || uiStateIdx != 0) return;
   STM32Serial.print("SEL=" + String(i) + "\n");
 }
+
+
 
 static void scrStartCb(lv_event_t *e)
 {
@@ -299,10 +299,14 @@ static void uiBuild(lv_obj_t *parent)
     lv_obj_clear_flag(uiTile[i], LV_OBJ_FLAG_SCROLLABLE);
     snprintf(cap, sizeof(cap), "DOZA %d", i + 1);
     uiMkLabel(uiTile[i], &lib_bold_20, 0xB0BEC5, cap, 10, 6);
+
     uiTileLbl[i] = uiMkLabel(uiTile[i], &lib_bold_48, 0xFFFFFF, "--", 0, 0);
+    lv_obj_add_flag(uiTile[i], LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(uiTile[i], tileCb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
   uiTiles();
 
+ 
   btnStartUi = lv_btn_create(parent);
   lv_obj_set_pos(btnStartUi, 650, 110); lv_obj_set_size(btnStartUi, 130, 56);
   lv_obj_add_event_cb(btnStartUi, scrStartCb, LV_EVENT_CLICKED, NULL);
