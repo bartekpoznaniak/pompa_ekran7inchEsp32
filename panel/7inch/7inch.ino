@@ -3,12 +3,17 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-// VERSIOION BP4
+// VERSIOION BP41
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
 lv_obj_t *lblPls; // PATCH-TEST
 lv_obj_t *lblBtn;
+lv_obj_t *lblLive;   // PATCH-LOG: biezacy stan z STM
+lv_obj_t *lblLog;    // PATCH-LOG: dziennik zdarzen z STM
+String liveState = "?", liveVol = "-", liveRate = "-";
+String logBuf = "";
+String lastLogState = "", lastLogPump = "";
 
  void readStm32Response();
 
@@ -208,6 +213,24 @@ lv_obj_center(bzl);
     lv_obj_set_style_bg_opa(lblStm, LV_OPA_COVER, 0);
     lv_obj_align(lblStm, LV_ALIGN_TOP_MID, 0, 5);
 
+    // PATCH-LOG: podglad stanu i dziennika z STM (lewa kolumna)
+    lblLive = lv_label_create(lv_layer_top());
+    lv_label_set_text(lblLive, "STAN: ?");
+    lv_obj_set_style_text_color(lblLive, lv_color_hex(0xFFFF00), 0);
+    lv_obj_set_style_bg_color(lblLive, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(lblLive, LV_OPA_COVER, 0);
+    lv_obj_set_width(lblLive, 262);
+    lv_obj_set_pos(lblLive, 5, 32);
+
+    lblLog = lv_label_create(lv_layer_top());
+    lv_label_set_text(lblLog, "");
+    lv_label_set_long_mode(lblLog, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_color(lblLog, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_color(lblLog, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(lblLog, LV_OPA_COVER, 0);
+    lv_obj_set_size(lblLog, 262, 215);
+    lv_obj_set_pos(lblLog, 5, 100);
+
     lvgl_port_unlock();
 
     STM32Serial.begin(115200, SERIAL_8N1, 44, 43);
@@ -228,6 +251,47 @@ void loop()
     delay(10);
 }
 
+// PATCH-LOG: aktualizacja podgladu (wywolywane pod lvgl_port_lock)
+static void uiTap(const String &r)
+{
+    bool log = true;
+
+    if (r.startsWith("STATE=")) {
+        liveState = r.substring(6);
+        log = (liveState != lastLogState);
+        lastLogState = liveState;
+    } else if (r.startsWith("VOL=")) {
+        liveVol = r.substring(4);
+        log = false;
+    } else if (r.startsWith("RATE=")) {
+        long v = r.substring(5).toInt();
+        liveRate = String(v / 10) + "." + String(v % 10) + " l/min";
+        log = false;
+    } else if (r.startsWith("PUMP=")) {
+        String v = r.substring(5);
+        log = (v != lastLogPump);
+        lastLogPump = v;
+    } else if (r.startsWith("PLS=") || r.startsWith("BM=") || r.startsWith("FLOW=") || r.startsWith("PONG")) {
+        log = false;
+    }
+
+    String live = "STAN: " + liveState + "\nVOL: " + liveVol + " ml\nPRZEPLYW: " + liveRate;
+    lv_label_set_text(lblLive, live.c_str());
+
+    if (log) {
+        logBuf += r + "\n";
+        int n = 0;
+        for (int i = 0; i < (int)logBuf.length(); i++) if (logBuf[i] == '\n') n++;
+        while (n > 13) {
+            int p = logBuf.indexOf('\n');
+            if (p < 0) break;
+            logBuf = logBuf.substring(p + 1);
+            n--;
+        }
+        lv_label_set_text(lblLog, logBuf.c_str());
+    }
+}
+
 void readStm32Response()
 {
     static String response = "";
@@ -243,6 +307,7 @@ void readStm32Response()
             if (response.length() > 0)
             {
                 lvgl_port_lock(-1);
+                uiTap(response);   // PATCH-LOG
 
                 if (response.startsWith("ENC="))
                 lv_label_set_text_fmt(lblEnc, "Enkoder: %s", response.c_str() + 4);
