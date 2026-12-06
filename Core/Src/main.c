@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP4
+  * BP45
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
