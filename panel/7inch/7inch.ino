@@ -3,7 +3,7 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-// VERSIOION BP471
+// VERSIOION BP472
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
