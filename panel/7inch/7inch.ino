@@ -3,7 +3,7 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-// VERSIOION BP474
+// VERSIOION BP476
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
@@ -494,7 +494,7 @@ static void setClose()
 
 static void pinDraw()
 {
-  String t = "";
+  String t;
   bool mask = (pinModeUi == 0 || pinModeUi == 1 || pinModeUi == 2);
 
   if (mask) {
@@ -503,37 +503,39 @@ static void pinDraw()
     }
   } else {
     t = pinBuf;
-    if (t.length() == 0) t = "-";
+    if (!t.length()) t = "-";
   }
 
   if (pinDots) lv_label_set_text(pinDots, t.c_str());
 }
 
+
 static void pinStart(int mode)
 {
-  char tt[40];
+  char tt[80];
   pinModeUi = mode;
   pinBuf = "";
-  if (mode == 1) pinNew = "";
-  setShow(PG_PIN);
-  if (mode == 4) {
-    snprintf(tt, sizeof(tt), "PRZEPLYWOMIERZ");
-    lv_label_set_text(setTitle, tt);
 
-    char kv[80];
-    snprintf(kv, sizeof(kv), "Aktualnie: %lu imp/l\nPodaj 1..1000000", (unsigned long)kImpL);
-    lv_label_set_text(pinMsg, kv);
-  }
-  else if (mode == 3) {
+  if (mode == 1) pinNew = "";
+
+  setShow(PG_PIN);
+
+  if (mode == 3) {
     snprintf(tt, sizeof(tt), "DOZA %d", doseEditIdx + 1);
     lv_label_set_text(setTitle, tt);
-    lv_label_set_text(pinMsg, "Podaj 0,1 l (1..65535)");
+    lv_label_set_text(pinMsg, "Podaj litry: 0,1 .. 6553,5");
+  } else if (mode == 4) {
+    lv_label_set_text(setTitle, "PRZEPŁYWOMIERZ");
+    snprintf(tt, sizeof(tt), "Aktualnie: %lu imp/l (1..1000000)", (unsigned long)kImpL);
+    lv_label_set_text(pinMsg, tt);
   } else {
     lv_label_set_text(setTitle, mode == 0 ? "PODAJ PIN" : "NOWY PIN");
     lv_label_set_text(pinMsg, mode == 0 ? "Wpisz 4 cyfry" : (mode == 1 ? "Wpisz nowy PIN" : "Powtórz nowy PIN"));
   }
+
   pinDraw();
 }
+
 
 static void pinDone()
 {
@@ -544,18 +546,28 @@ static void pinDone()
       setShow(PG_MENU);
       return;
     }
+
     lv_label_set_text(pinMsg, "Błędny PIN");
+
   } else if (pinModeUi == 3) {
-    long v = pinBuf.toInt();
-    if (v >= 1 && v <= 65535) {
-      STM32Serial.print("SETD=" + String(doseEditIdx) + "," + String(v) + "\n");
-      doseDl[doseEditIdx] = (uint32_t)v;
-      uiTiles(); dosePageRefresh();
+    String s = pinBuf;
+    s.replace(",", ".");
+
+    double lit = s.toDouble();
+    long dl = (long)(lit * 10.0 + 0.5);
+
+    if (lit > 0.0 && dl >= 1 && dl <= 65535) {
+      STM32Serial.print("SETD=" + String(doseEditIdx) + "," + String(dl) + "\n");
+      doseDl[doseEditIdx] = (uint32_t)dl;
+      uiTiles();
+      dosePageRefresh();
       setShow(PG_DOSE);
       setToastShow("Doza zapisana");
       return;
     }
+
     lv_label_set_text(pinMsg, "Zła wartość");
+
   } else if (pinModeUi == 4) {
     long v = pinBuf.toInt();
 
@@ -570,11 +582,13 @@ static void pinDone()
       return;
     }
 
-    lv_label_set_text(pinMsg, "Zla wartosc");
+    lv_label_set_text(pinMsg, "Zła wartość");
+
   } else if (pinModeUi == 1) {
     pinNew = pinBuf;
     pinModeUi = 2;
     lv_label_set_text(pinMsg, "Powtórz nowy PIN");
+
   } else {
     if (strcmp(pinBuf.c_str(), pinNew.c_str()) == 0) {
       setPin = pinNew;
@@ -585,29 +599,58 @@ static void pinDone()
       setToastShow("PIN zmieniony");
       return;
     }
+
     pinModeUi = 1;
     lv_label_set_text(pinMsg, "PIN się różni. Od nowa");
   }
+
   pinBuf = "";
   pinDraw();
 }
+
 
 static void pinKeyCb(lv_event_t *e)
 {
   int k = (int)(intptr_t)lv_event_get_user_data(e);
   setLastAct = millis();
-  if (k == 10) { if (pinBuf.length()) pinBuf = pinBuf.substring(0, pinBuf.length() - 1); }
-  else if (k == 11) { if ((pinModeUi == 3 || pinModeUi == 4) && pinBuf.length() > 0) { pinDone(); return; } }
-  else {
-    int maxLen = (pinModeUi == 4) ? 7 : (pinModeUi == 3) ? 5 : 4;
-    if ((int)pinBuf.length() < maxLen) pinBuf += (char)('0' + k);
+
+  if (k == 10) {
+    if (pinBuf.length()) pinBuf = pinBuf.substring(0, pinBuf.length() - 1);
+
+  } else if (k == 11) {
+    if (pinModeUi == 3 || pinModeUi == 4) {
+      if (pinBuf.length()) {
+        pinDone();
+        return;
+      }
+    } else if (pinBuf.length() == 4) {
+      pinDone();
+      return;
+    }
+
+  } else if (k == 12) {
+    if (pinModeUi == 3 && pinBuf.indexOf(',') < 0 && pinBuf.length() < 7) {
+      pinBuf += ',';
+    }
+
+  } else {
+    int maxLen = (pinModeUi == 4) ? 7 : (pinModeUi == 3) ? 7 : 4;
+
+    if ((int)pinBuf.length() < maxLen) {
+      pinBuf += (char)('0' + k);
+    }
+
+    if (pinModeUi == 0 || pinModeUi == 1 || pinModeUi == 2) {
+      if (pinBuf.length() == 4) {
+        pinDone();
+        return;
+      }
+    }
   }
 
   pinDraw();
-
-  int submitLen = (pinModeUi == 3 || pinModeUi == 4) ? 99 : 4;
-  if ((int)pinBuf.length() == submitLen) pinDone();
 }
+
 
 static void setBackCb(lv_event_t *e)
 {
@@ -752,8 +795,8 @@ static void setRootBuild()
 {
   static const char *const mn[8] = {"Dozy", "Przepływomierz", "Kompensacja wybiegu", "Kasuj SESJĘ",
                                     "Kasuj RAZEM", "Przełączniki", "Hasło", "Wersja"};
-  static const char *const kt[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "<", "0", "OK"};
-  static const int kv[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11};
+    static const char *const kt[13] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", ",", "0", "<", "OK"};
+  static const int kv[13] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 0, 10, 11};
 
   setRoot = lv_obj_create(lv_layer_top());
   lv_obj_remove_style_all(setRoot);
@@ -789,9 +832,11 @@ static void setRootBuild()
   lv_obj_align(pinMsg, LV_ALIGN_TOP_MID, 0, 4);
   pinDots = uiMkLabel(setPage[PG_PIN], &lib_bold_48, 0xFFFFFF, "- - - - ", 0, 0);
   lv_obj_align(pinDots, LV_ALIGN_TOP_MID, 0, 46);
-  for (int i = 0; i < 12; i++)
-    setMkBtn(setPage[PG_PIN], kt[i], &lib_bold_48, 195 + (i % 3) * 140, 108 + (i / 3) * 72, 130, 64,
+
+  for (int i = 0; i < 13; i++)
+    setMkBtn(setPage[PG_PIN], kt[i], &lib_bold_48, 195 + (i % 4) * 140, 108 + (i / 4) * 72, 130, 64,
              pinKeyCb, (void *)(intptr_t)kv[i]);
+
 
   setMkBtn(setPage[PG_PASS], "Zmień PIN", &lib_bold_32, 20, 12, 370, 76, passChangeCb, NULL);
   uiMkLabel(setPage[PG_PASS], &lib_bold_32, 0xFFFFFF, "Wejście bez hasła", 20, 128);

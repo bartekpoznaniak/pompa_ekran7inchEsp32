@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP474
+  * BP475
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -915,6 +915,10 @@ static void app_poll(void)
                (unsigned long)(((uint64_t)p * 1000000ULL) / cfg.ppl_milli), (unsigned long)run_ml);
       tx_line(t);
       send_vol();
+
+      snprintf(t, sizeof(t), "SES=%lu\r\n", (unsigned long)(ses_ml + cur_ml()));
+      tx_line(t);
+
       snprintf(t, sizeof(t), "RATE=%lu\r\n", (unsigned long)calc_rate_x10());
       tx_line(t);
     }
