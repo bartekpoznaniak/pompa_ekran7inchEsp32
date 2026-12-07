@@ -3,7 +3,7 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-// VERSIOION BP472
+// VERSIOION BP474
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
@@ -152,6 +152,7 @@ static void scrStopCb(lv_event_t *e);
 static void scrSync();
 static void dosePageRefresh();
 static uint32_t lastRx = 0;
+static uint32_t kImpL = 0;   /* aktualne impulsy / litr */
 static lv_obj_t *cmpValLbl = NULL;
 static lv_obj_t *swCmpAuto = NULL;
 static uint32_t cmpMl = 0;
@@ -391,7 +392,7 @@ static void uiHandleLine(const char *s)
     p = e;
     if (*p != ';') return;
     p++;
-    (void)strtoul(p, &e, 10);
+    kImpL = strtoul(p, &e, 10) / 1000U;
     p = e;
     if (*p != ';') return;
     p++;
@@ -493,10 +494,19 @@ static void setClose()
 
 static void pinDraw()
 {
-  char t[12];
-  for (int i = 0; i < 4; i++) { t[2 * i] = (i < (int)pinBuf.length()) ? '*' : '-'; t[2 * i + 1] = ' '; }
-  t[8] = '\0';
-  if (pinDots) lv_label_set_text(pinDots, t);
+  String t = "";
+  bool mask = (pinModeUi == 0 || pinModeUi == 1 || pinModeUi == 2);
+
+  if (mask) {
+    for (int i = 0; i < 4; i++) {
+      t += (i < (int)pinBuf.length()) ? "* " : "- ";
+    }
+  } else {
+    t = pinBuf;
+    if (t.length() == 0) t = "-";
+  }
+
+  if (pinDots) lv_label_set_text(pinDots, t.c_str());
 }
 
 static void pinStart(int mode)
@@ -506,10 +516,18 @@ static void pinStart(int mode)
   pinBuf = "";
   if (mode == 1) pinNew = "";
   setShow(PG_PIN);
-  if (mode == 3) {
+  if (mode == 4) {
+    snprintf(tt, sizeof(tt), "PRZEPLYWOMIERZ");
+    lv_label_set_text(setTitle, tt);
+
+    char kv[80];
+    snprintf(kv, sizeof(kv), "Aktualnie: %lu imp/l\nPodaj 1..1000000", (unsigned long)kImpL);
+    lv_label_set_text(pinMsg, kv);
+  }
+  else if (mode == 3) {
     snprintf(tt, sizeof(tt), "DOZA %d", doseEditIdx + 1);
     lv_label_set_text(setTitle, tt);
-    lv_label_set_text(pinMsg, "Podaj 0,1 l (1..9999)");
+    lv_label_set_text(pinMsg, "Podaj 0,1 l (1..65535)");
   } else {
     lv_label_set_text(setTitle, mode == 0 ? "PODAJ PIN" : "NOWY PIN");
     lv_label_set_text(pinMsg, mode == 0 ? "Wpisz 4 cyfry" : (mode == 1 ? "Wpisz nowy PIN" : "Powtórz nowy PIN"));
@@ -529,7 +547,7 @@ static void pinDone()
     lv_label_set_text(pinMsg, "Błędny PIN");
   } else if (pinModeUi == 3) {
     long v = pinBuf.toInt();
-    if (v >= 1 && v <= 9999) {
+    if (v >= 1 && v <= 65535) {
       STM32Serial.print("SETD=" + String(doseEditIdx) + "," + String(v) + "\n");
       doseDl[doseEditIdx] = (uint32_t)v;
       uiTiles(); dosePageRefresh();
@@ -538,6 +556,21 @@ static void pinDone()
       return;
     }
     lv_label_set_text(pinMsg, "Zła wartość");
+  } else if (pinModeUi == 4) {
+    long v = pinBuf.toInt();
+
+    if (v >= 1 && v <= 1000000) {
+      char cmd[32];
+      snprintf(cmd, sizeof(cmd), "SETK=%ld\n", v * 1000L);
+      STM32Serial.print(cmd);
+
+      kImpL = (uint32_t)v;
+      setShow(PG_MENU);
+      setToastShow("Kalibracja zapisana");
+      return;
+    }
+
+    lv_label_set_text(pinMsg, "Zla wartosc");
   } else if (pinModeUi == 1) {
     pinNew = pinBuf;
     pinModeUi = 2;
@@ -564,10 +597,16 @@ static void pinKeyCb(lv_event_t *e)
   int k = (int)(intptr_t)lv_event_get_user_data(e);
   setLastAct = millis();
   if (k == 10) { if (pinBuf.length()) pinBuf = pinBuf.substring(0, pinBuf.length() - 1); }
-  else if (k == 11) pinBuf = "";
-  else if (pinBuf.length() < 4) pinBuf += (char)('0' + k);
+  else if (k == 11) { if ((pinModeUi == 3 || pinModeUi == 4) && pinBuf.length() > 0) { pinDone(); return; } }
+  else {
+    int maxLen = (pinModeUi == 4) ? 7 : (pinModeUi == 3) ? 5 : 4;
+    if ((int)pinBuf.length() < maxLen) pinBuf += (char)('0' + k);
+  }
+
   pinDraw();
-  if (pinBuf.length() == 4) pinDone();
+
+  int submitLen = (pinModeUi == 3 || pinModeUi == 4) ? 99 : 4;
+  if ((int)pinBuf.length() == submitLen) pinDone();
 }
 
 static void setBackCb(lv_event_t *e)
@@ -593,7 +632,7 @@ static void setMenuCb(lv_event_t *e)
   else if (i == 4) { STM32Serial.print("RTOT\n"); setToastShow("Razem wyzerowane"); }
   else if (i == 5) setShow(PG_SW);
   else if (i == 6) setShow(PG_PASS);
-  else if (i == 7) setToastShow(FW_ESP_TXT); else if (i == 2) setShow(PG_CMP); else setToastShow("Ta opcja będzie w następnym etapie");
+  else if (i == 7) setToastShow(FW_ESP_TXT); else if (i == 2) setShow(PG_CMP); else if (i == 1) pinStart(4); else setToastShow("Ta opcja będzie w następnym etapie");
 }
 
 static void passChangeCb(lv_event_t *e)
@@ -713,7 +752,7 @@ static void setRootBuild()
 {
   static const char *const mn[8] = {"Dozy", "Przepływomierz", "Kompensacja wybiegu", "Kasuj SESJĘ",
                                     "Kasuj RAZEM", "Przełączniki", "Hasło", "Wersja"};
-  static const char *const kt[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "<", "0", "C"};
+  static const char *const kt[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "<", "0", "OK"};
   static const int kv[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11};
 
   setRoot = lv_obj_create(lv_layer_top());

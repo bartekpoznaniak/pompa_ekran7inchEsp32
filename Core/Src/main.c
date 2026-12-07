@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP4701
+  * BP474
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -567,8 +567,8 @@ static void nv_defaults(void)
 static void nv_sanitize(void)
 {
   for (int i = 0; i < NV_DOSE_MAX; i++)
-    if (cfg.dose_dl[i] < 1 || cfg.dose_dl[i] > 9999) cfg.dose_dl[i] = 100;
-  if (cfg.ppl_milli < 1000UL || cfg.ppl_milli > 200000UL) cfg.ppl_milli = PPL_DEFAULT_MILLI;
+    if (cfg.dose_dl[i] < 1 || cfg.dose_dl[i] > 65535) cfg.dose_dl[i] = 100;
+  if (cfg.ppl_milli < 1000UL || cfg.ppl_milli > 1000000000UL) cfg.ppl_milli = PPL_DEFAULT_MILLI;
   if (cfg.sel >= DOSE_COUNT) cfg.sel = 0;
   if ((cfg.spare & 0x3FFFU) > 16383U) cfg.spare = (uint16_t)(cfg.spare & 0xC000U);
 }
@@ -957,7 +957,7 @@ static void line_cmd(const char *s)
     char *e = NULL;
     long i = strtol(s + 5, &e, 10), v = 0;
     if (e && *e == ',') v = strtol(e + 1, &e, 10); else i = -1;
-    if (i < 0 || i >= DOSE_COUNT || v < 1 || v > 9999) tx_line("ERR=ARG\r\n");
+    if (i < 0 || i >= DOSE_COUNT || v < 1 || v > 65535) tx_line("ERR=ARG\r\n");
     else if (busy()) tx_line("ERR=BUSY\r\n");
     else {
       cfg.dose_dl[i] = (uint16_t)v;
@@ -966,7 +966,7 @@ static void line_cmd(const char *s)
     }
   } else if (strncmp(s, "SETK=", 5) == 0) {          /* SETK=<imp/l x1000> */
     long v = strtol(s + 5, NULL, 10);
-    if (v < 1000L || v > 200000L) tx_line("ERR=ARG\r\n");
+    if (v < 1000L || v > 1000000000L) tx_line("ERR=ARG\r\n");
     else if (busy()) tx_line("ERR=BUSY\r\n");
     else { cfg.ppl_milli = (uint32_t)v; nv_commit(); send_cfg(); }
   } else if (strcmp(s, "RTOT") == 0) {
