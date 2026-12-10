@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP475
+  * BP4768
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -717,11 +717,27 @@ static int busy(void)
   return st == ST_RUN || st == ST_PAUSE || settling || pump_on;
 }
 
+static volatile uint32_t dbg_rxb, dbg_rxl, dbg_ore;
+static volatile uint8_t dbg_last[16];
+static volatile uint8_t dbg_li;
+
 static void send_state(void)
 {
   static const char *const nm[4] = {"READY", "RUN", "PAUSE", "ALARM"};
   char t[24];
   snprintf(t, sizeof(t), "STATE=%s\r\n", nm[(int)st & 3]);
+  tx_line(t);
+  if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_ORE)) { dbg_ore++; __HAL_UART_CLEAR_OREFLAG(&huart2); }
+  { char u[40]; snprintf(u, sizeof(u), "RXD=%lu,%lu,%lu\r\n", (unsigned long)dbg_rxb, (unsigned long)dbg_rxl, (unsigned long)dbg_ore); tx_line(u); }
+  {
+    char a[20], h[20], o[40]; uint8_t k;
+    for (k = 0; k < 16; k++) { uint8_t b = dbg_last[(uint8_t)(dbg_li + k) & 15U]; a[k] = (b >= 32 && b < 127) ? (char)b : '.'; }
+    a[16] = 0;
+    for (k = 0; k < 8; k++) snprintf(h + 2 * k, 3, "%02X", dbg_last[(uint8_t)(dbg_li - 8 + k) & 15U]);
+    snprintf(o, sizeof(o), "RXA=%s\r\n", a); tx_line(o);
+    snprintf(o, sizeof(o), "RXH=%s\r\n", h); tx_line(o);
+  }
+  snprintf(t, sizeof(t), "ACT=%d\r\n", (st == ST_RUN || st == ST_PAUSE) ? (int)run_idx : -1);
   tx_line(t);
 }
 
@@ -772,7 +788,7 @@ static void finalize_run(void)
   last_ml = ml;
   ses_ml += ml;
   cfg.total_ml += ml;
-  if ((cfg.spare & 0xC000U) == 0xC000U) {
+  if (run_idx >= 0 && (cfg.spare & 0xC000U) == 0xC000U) {
     uint32_t over = (ml > run_ml) ? (ml - run_ml) : 0;
     uint32_t avg = cfg.spare & 0x7FFFU;
     avg = (avg == 0) ? over : (uint32_t)(((uint64_t)avg * 3 + over) / 4);
@@ -803,11 +819,11 @@ static void select_dose(int i)
 static void run_start(int i)
 {
   char t[48];
-  if (st != ST_READY || settling || pump_on || i < 0 || i >= DOSE_COUNT) return;
+  if (st != ST_READY || settling || pump_on || i < -1 || i >= DOSE_COUNT) return;
   run_idx = (int8_t)i;
   manual_on = 0;
   flow_pulses = 0; run_last_cnt = 0; got_pulse = 0; fin_pending = 0; last_ml = 0;
-  run_ml = (uint32_t)cfg.dose_dl[i] * 100UL;
+  run_ml = (i >= 0) ? ((uint32_t)cfg.dose_dl[i] * 100UL) : 0UL;
   run_target = (uint32_t)((((uint64_t)run_ml * cfg.ppl_milli) + 500000ULL) / 1000000ULL);
   if (run_target == 0) run_target = 1;
   if (cfg.spare & 0x8000U) {
@@ -816,6 +832,7 @@ static void run_start(int i)
     if (cut >= run_target) run_target = 1;
     else run_target -= cut;
   }
+  if (i < 0) run_target = 0xFFFFFFFFUL;   /* START bez dozy: do STOP */
   run_last_pulse_tick = run_last_report = HAL_GetTick();
   st = ST_RUN;
   pump_set(1);
@@ -868,11 +885,9 @@ static void end_run(int mode)
 static void btn_event(int i)
 {
   if (i < DOSE_COUNT) {                         /* wybor dozy - tylko w stanie GOTOWA */
-    if (st == ST_READY && !busy()) select_dose(i);
+    if (st == ST_READY && !busy()) run_start(i);
   } else if (i == BTN_START) {
-    if (st == ST_READY && !busy()) run_start((int)cfg.sel);
-    else if (st == ST_RUN)   run_pause();
-    else if (st == ST_PAUSE) run_resume();
+    if (st == ST_READY && !busy()) run_start(-1);
   } else if (i == BTN_STOP) {
     if (st == ST_RUN || st == ST_PAUSE) end_run(2);
     else if (st == ST_ALARM) { st = ST_READY; send_state(); send_vol(); }
@@ -956,6 +971,7 @@ static void app_poll(void)
     t_rep = now;
     send_state();
     if (st != ST_RUN) {
+      send_cfg();
       send_vol();
       snprintf(t, sizeof(t), "RATE=%lu\r\n", (unsigned long)calc_rate_x10());
       tx_line(t);
@@ -971,6 +987,8 @@ static void app_poll(void)
 static void line_cmd(const char *s)
 {
   char t[48];
+  dbg_rxl++;
+  if (strncmp(s, "SETD", 4) == 0) { snprintf(t, sizeof(t), "RX=%.40s\r\n", s); tx_line(t); }
   if (strcmp(s, "GET") == 0) {
     send_cfg();
     send_state();
@@ -985,7 +1003,8 @@ static void line_cmd(const char *s)
     else {
       cfg.dose_dl[i] = (uint16_t)v;
       if (st == ST_READY && i == (long)cfg.sel) { run_ml = (uint32_t)v * 100UL; last_ml = 0; }
-      nv_commit(); send_cfg(); send_vol();
+      int r = nv_commit(); send_cfg(); send_vol();
+      snprintf(t, sizeof(t), "ACK=SETD,%ld,%ld,%d,%u\r\n", i, v, r, (unsigned)cfg.dose_dl[i]); tx_line(t);
     }
   } else if (strncmp(s, "SETK=", 5) == 0) {          /* SETK=<imp/l x1000> */
     long v = strtol(s + 5, NULL, 10);
@@ -1002,10 +1021,12 @@ static void line_cmd(const char *s)
     if (i < 0 || i >= DOSE_COUNT) tx_line("ERR=ARG\r\n");
     else if (busy()) tx_line("ERR=BUSY\r\n");
     else select_dose((int)i);
+  } else if (strncmp(s, "DOSE=", 5) == 0) {
+    long i = strtol(s + 5, NULL, 10);
+    if (i < 0 || i >= DOSE_COUNT) tx_line("ERR=ARG\r\n");
+    else if (st == ST_READY && !busy()) run_start((int)i);
   } else if (strcmp(s, "START") == 0) {
-    if (st == ST_READY && !busy()) run_start((int)cfg.sel);
-    else if (st == ST_RUN) run_pause();
-    else if (st == ST_PAUSE) run_resume();
+    if (st == ST_READY && !busy()) run_start(-1);
   } else if (strcmp(s, "STOP") == 0) {
     if (st == ST_RUN || st == ST_PAUSE) end_run(2);
     else if (st == ST_ALARM) { st = ST_READY; send_state(); send_vol(); }
@@ -1046,6 +1067,8 @@ static void handle_cmd(UART_HandleTypeDef *h, uint8_t c)
   static uint8_t ln = 0;
   static uint32_t lt = 0;
   char tx[64];
+  dbg_rxb++;
+  dbg_last[dbg_li++ & 15U] = c;
   tx[0] = '\0';
 
   if (ln > 0 && (HAL_GetTick() - lt) > 200U) ln = 0;      /* niedokonczona linia - porzuc */

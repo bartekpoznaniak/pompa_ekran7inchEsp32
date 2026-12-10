@@ -3,7 +3,7 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-// VERSIOION BP476
+// VERSIOION BP4768
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
@@ -139,11 +139,20 @@ static lv_obj_t *uiBar, *uiBarLbl, *uiVol, *uiRate, *uiSes, *uiTot;
 static lv_obj_t *uiTile[UI_MAXD], *uiTileLbl[UI_MAXD];
 static int      uiStateIdx = -1;
 static int      doseN = 4, selDose = 0;
+static int      actDose = -1;   /* dawka, ktora teraz pompuje (-1 = brak) */
 static uint32_t doseDl[UI_MAXD] = {50, 100, 200, 500, 100, 100};
 static uint32_t volMl = 0, tgtMl = 0, rateX10 = 0, sesMl = 0, totMl = 0;
 static bool     cfgOk = false, linkOk = false;
 static bool     setNoPin = true, setTouchDose = false, setScrBtn = false;
 static int      doseEditIdx = -1;
+static int      doseWait = -1;
+static uint32_t doseWaitT0 = 0;
+static String   dbgLine = "";
+static uint32_t rxdB = 0, rxdB0 = 0, rxdOre = 0;
+static String   rxA = "", rxH = "";
+static bool     dbgHold = false;
+static uint32_t doseWaitVal = 0;
+static int      doseWaitTry = 0;
 static lv_obj_t *btnStartUi = NULL, *btnStopUi = NULL;
 static lv_obj_t *doseBtn[UI_MAXD];
 static void tileCb(lv_event_t *e);
@@ -151,6 +160,7 @@ static void scrStartCb(lv_event_t *e);
 static void scrStopCb(lv_event_t *e);
 static void scrSync();
 static void dosePageRefresh();
+static void setToastShow(const char *t);
 static uint32_t lastRx = 0;
 static uint32_t kImpL = 0;   /* aktualne impulsy / litr */
 static lv_obj_t *cmpValLbl = NULL;
@@ -196,7 +206,8 @@ static void uiVolSet()
   char a[16], b[16], t[48];
   fmtDl(a, sizeof(a), mlToDl(volMl));
   fmtDl(b, sizeof(b), mlToDl(tgtMl));
-  snprintf(t, sizeof(t), "%s / %s l", a, b);
+  if (actDose >= 0 && tgtMl > 0) snprintf(t, sizeof(t), "%s / %s l", a, b);
+  else snprintf(t, sizeof(t), "%s l", a);
   lv_label_set_text(uiVol, t);
 }
 
@@ -230,7 +241,7 @@ static void uiTiles()
   for (int i = 0; i < UI_MAXD; i++) {
     if (i >= doseN) { lv_obj_add_flag(uiTile[i], LV_OBJ_FLAG_HIDDEN); continue; }
     char a[16], t[24];
-    bool sel = (i == selDose);
+    bool sel = (i == actDose);
     lv_obj_clear_flag(uiTile[i], LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_size(uiTile[i], w, 110);
     lv_obj_set_pos(uiTile[i], 20 + i * (w + gap), 350); //bylo 350
@@ -238,8 +249,8 @@ static void uiTiles()
     lv_obj_set_style_border_width(uiTile[i], sel ? 5 : 2, 0);
     lv_obj_set_style_border_color(uiTile[i], lv_color_hex(sel ? 0xFFFFFF : 0x3A4A5C), 0);
 
-    fmtDl(a, sizeof(a), doseDl[i]);
-    snprintf(t, sizeof(t), "%s l", a);
+    if (cfgOk) { fmtDl(a, sizeof(a), doseDl[i]); snprintf(t, sizeof(t), "%s l", a); }
+    else snprintf(t, sizeof(t), "--");
     lv_label_set_text(uiTileLbl[i], t);
     lv_obj_align(uiTileLbl[i], LV_ALIGN_CENTER, 0, 10);
   }
@@ -249,8 +260,8 @@ static void tileCb(lv_event_t *e)
 {
   int i = (int)(intptr_t)lv_event_get_user_data(e);
   // lv_obj_set_style_bg_color(uiTile[i], lv_color_hex(0xFF0000), 0);
-  if (!setTouchDose || uiStateIdx != 0) return;
-  STM32Serial.print("SEL=" + String(i) + "\n");
+  if (!cfgOk || !setTouchDose || uiStateIdx != 0) return;
+  STM32Serial.print("DOSE=" + String(i) + "\n");
 }
 
 
@@ -258,7 +269,7 @@ static void tileCb(lv_event_t *e)
 static void scrStartCb(lv_event_t *e)
 {
   (void)e;
-  if (uiStateIdx == 0 || uiStateIdx == 1 || uiStateIdx == 2) STM32Serial.print("START\n");
+  if (uiStateIdx == 0) STM32Serial.print("START\n");
 }
 
 static void scrStopCb(lv_event_t *e)
@@ -364,9 +375,29 @@ static void uiHandleLine(const char *s)
   } else if (!strncmp(s, "RATE=", 5)) {
     uint32_t r = strtoul(s + 5, NULL, 10);
     if (r != rateX10) { rateX10 = r; uiRateSet(); }
+  } else if (!strncmp(s, "ACT=", 4)) {
+    int k = atoi(s + 4);
+    if (k < -1 || k >= doseN) k = -1;
+    if (k != actDose) { actDose = k; uiTiles(); uiVolSet(); }
   } else if (!strncmp(s, "SEL=", 4)) {
     int k = atoi(s + 4);
     if (k >= 0 && k < doseN && k != selDose) { selDose = k; uiTiles(); }
+  } else if (!strncmp(s, "RXA=", 4)) {
+    rxA = String(s + 4);
+  } else if (!strncmp(s, "RXH=", 4)) {
+    rxH = String(s + 4);
+  } else if (!strncmp(s, "RXD=", 4)) {
+    char *e4 = NULL;
+    rxdB = strtoul(s + 4, &e4, 10);
+    if (e4 && *e4 == ',') { e4 = strchr(e4 + 1, ','); if (e4) rxdOre = strtoul(e4 + 1, NULL, 10); }
+  } else if (!strncmp(s, "RX=", 3) || !strncmp(s, "ACK=", 4)) {
+    dbgLine = String(s);
+  } else if (!strncmp(s, "ERR=", 4)) {
+    dbgLine = String(s);
+    if (!strncmp(s + 4, "BUSY", 4)) setToastShow("STM zajęty - nie zapisano");
+    else if (!strncmp(s + 4, "NVWRITE", 7)) setToastShow("BŁĄD ZAPISU W STM!");
+    else if (!strncmp(s + 4, "ARG", 3)) setToastShow("Błędna wartość");
+    doseWait = -1;
   } else if (!strncmp(s, "SES=", 4)) {
     sesMl = strtoul(s + 4, NULL, 10);
     uiSesSet();
@@ -428,6 +459,12 @@ static void uiHandleLine(const char *s)
     cfgOk = true;
     uiTiles();
     uiTotSet();
+    if (doseWait >= 0 && doseDl[doseWait] == doseWaitVal) {
+      const char *q = strchr(p, ';');
+      bool nvOk = !q || atoi(q + 1) != 0;
+      doseWait = -1;
+      setToastShow(nvOk ? "Doza zapisana w STM" : "UWAGA: PAMIĘĆ STM WYŁĄCZONA");
+    }
   }
 }
 
@@ -439,6 +476,7 @@ static void uiLinkCheck()
     pumpOn = false;
     cfgOk = false;
     lvgl_port_lock(-1);
+    uiTiles();
     uiBarSet("BRAK POŁĄCZENIA", 0x444444, 0xFFFFFF);
     if (uiClk) { lv_label_set_text(uiClk, "--:--:--"); lv_label_set_text(uiDat, ""); }
     lvgl_port_unlock();
@@ -583,11 +621,9 @@ static void pinDone()
 
     if (lit > 0.0 && dl >= 1 && dl <= 65535) {
       STM32Serial.print("SETD=" + String(doseEditIdx) + "," + String(dl) + "\n");
-      doseDl[doseEditIdx] = (uint32_t)dl;
-      uiTiles();
-      dosePageRefresh();
+      doseWait = doseEditIdx; doseWaitVal = (uint32_t)dl; dbgLine = "brak odpowiedzi"; rxdB0 = rxdB; dbgHold = false; doseWaitTry = 1; doseWaitT0 = millis();
       setShow(PG_DOSE);
-      setToastShow("Doza zapisana");
+      setToastShow("Zapisuję w STM...");
       return;
     }
 
@@ -940,8 +976,16 @@ static void setTick(lv_timer_t *t)
     lv_obj_set_style_opa(gearBtn, ready ? LV_OPA_COVER : LV_OPA_30, 0);
   }
   if (!setRoot) return;
+  if (setCur == PG_DOSE) dosePageRefresh();
+  if (doseWait >= 0 && (uint32_t)(millis() - doseWaitT0) > 800UL) {
+    if (doseWaitTry < 3) {
+      STM32Serial.print("SETD=" + String(doseWait) + "," + String(doseWaitVal) + "\n");
+      doseWaitTry++; doseWaitT0 = millis();
+    } else { doseWait = -1; dbgHold = true;
+      setToastShow((String("STM: ") + dbgLine + " B+" + String(rxdB - rxdB0) + " O" + String(rxdOre) + "\nA:" + rxA + "\nH:" + rxH).c_str()); }
+  }
   if (!ready || (uint32_t)(millis() - setLastAct) > SET_IDLE_MS) { setClose(); return; }
-  if (setToast && !lv_obj_has_flag(setToast, LV_OBJ_FLAG_HIDDEN) && (uint32_t)(millis() - toastT0) > 2500UL)
+  if (setToast && !lv_obj_has_flag(setToast, LV_OBJ_FLAG_HIDDEN) && (uint32_t)(millis() - toastT0) > (dbgHold ? 12000UL : 2500UL))
     lv_obj_add_flag(setToast, LV_OBJ_FLAG_HIDDEN);
 }
 
