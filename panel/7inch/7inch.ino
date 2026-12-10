@@ -320,6 +320,27 @@ static void uiBuild(lv_obj_t *parent)
   scrSync();
 }
 
+/* ===== ZEGAR: TIME=RRRR-MM-DD GG:MM:SS z STM ===== */
+static lv_obj_t *uiClk = NULL, *uiDat = NULL;
+
+static void uiClockSet(const char *v)
+{
+  if (!uiClk) {
+    uiClk = uiMkLabel(lv_layer_top(), &lib_bold_32, 0x9FD3FF, "--:--:--", 620, 295);
+    uiDat = uiMkLabel(lv_layer_top(), &lib_bold_20, 0xB0BEC5, "", 620, 328);
+  }
+  if (strlen(v) >= 19 && v[4] == '-' && v[7] == '-' && v[13] == ':' && v[16] == ':') {
+    char t[12], d[16];
+    snprintf(t, sizeof(t), "%.8s", v + 11);
+    snprintf(d, sizeof(d), "%.2s.%.2s.%.4s", v + 8, v + 5, v);
+    lv_label_set_text(uiClk, t);
+    lv_label_set_text(uiDat, d);
+  } else {
+    lv_label_set_text(uiClk, "--:--:--");
+    lv_label_set_text(uiDat, "");
+  }
+}
+
 static void uiHandleLine(const char *s)
 {
   char *e = NULL;
@@ -373,6 +394,9 @@ static void uiHandleLine(const char *s)
       }
     }
   }
+  else if (!strncmp(s, "TIME=", 5)) {
+    uiClockSet(s + 5);
+  }
   else if (!strncmp(s, "CFG=", 4)) {
     /* CFG=<n>;<d0>,<d1>,..;<sel>;<imp/l x1000>;<razem ml>;<nv ok> */
     const char *p = s + 4;
@@ -416,6 +440,7 @@ static void uiLinkCheck()
     cfgOk = false;
     lvgl_port_lock(-1);
     uiBarSet("BRAK POŁĄCZENIA", 0x444444, 0xFFFFFF);
+    if (uiClk) { lv_label_set_text(uiClk, "--:--:--"); lv_label_set_text(uiDat, ""); }
     lvgl_port_unlock();
   }
 }

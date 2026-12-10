@@ -38,6 +38,15 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* RTC_TEST: 1 = test wykrycia DS3231 (dioda PC13), 0 = firmware jak dotad */
+#define RTC_TEST 0
+#define RTC_BUILD_Y  26
+#define RTC_BUILD_MO 12
+#define RTC_BUILD_D  10
+#define RTC_BUILD_H  19
+#define RTC_BUILD_MI 48
+#define RTC_BUILD_S  41
+#define RTC_BUILD_DOW 4  /* 1=pon .. 7=nie */
 
 /* PATCH-ETAP1 PD */
 #define NBTN 8
@@ -137,6 +146,10 @@ static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
+#if RTC_TEST
+static void rtc_test_step(void);
+#endif
+static void rtc_app_step(void);
 static void handle_cmd(UART_HandleTypeDef *h, uint8_t c);
 
 /* PATCH-ETAP1 PFP */
@@ -215,12 +228,18 @@ int main(void)
       /* USER CODE END WHILE */
 
       /* USER CODE BEGIN 3 */
+#if RTC_TEST
+      (void)led_tick;
+      rtc_test_step();
+#else
       if ((uint32_t)(HAL_GetTick() - led_tick) >= 500U)
       {
         led_tick = HAL_GetTick();
         HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
       }
+#endif
 
+      rtc_app_step();
       app_poll();
 
       if (HAL_UART_Receive(&huart2, &rx2, 1, 0) == HAL_OK)
@@ -1089,6 +1108,197 @@ static void handle_cmd(UART_HandleTypeDef *h, uint8_t c)
     HAL_UART_Transmit(h, (uint8_t *)tx, (uint16_t)strlen(tx), 100);
   }
 }
+
+
+/* ===== RTC: programowy I2C na PB10 (SCL) / PB11 (SDA), open-drain ===== */
+#define RT_SCL GPIO_PIN_10
+#define RT_SDA GPIO_PIN_11
+
+static void rt_dly(void) { for (volatile int i = 0; i < 20; i++) { __NOP(); } }
+static void rt_scl(int h) { HAL_GPIO_WritePin(GPIOB, RT_SCL, h ? GPIO_PIN_SET : GPIO_PIN_RESET); rt_dly(); }
+static void rt_sda(int h) { HAL_GPIO_WritePin(GPIOB, RT_SDA, h ? GPIO_PIN_SET : GPIO_PIN_RESET); rt_dly(); }
+static int  rt_rd(void)   { return HAL_GPIO_ReadPin(GPIOB, RT_SDA) == GPIO_PIN_SET; }
+
+static void rt_scl_release(void)
+{
+  uint32_t n = 2000;
+  rt_scl(1);
+  while (HAL_GPIO_ReadPin(GPIOB, RT_SCL) == GPIO_PIN_RESET && n--) { }
+}
+
+static void rt_init(void)
+{
+  GPIO_InitTypeDef g = {0};
+  HAL_GPIO_WritePin(GPIOB, RT_SCL | RT_SDA, GPIO_PIN_SET);
+  g.Pin = RT_SCL | RT_SDA;
+  g.Mode = GPIO_MODE_OUTPUT_OD;
+  g.Pull = GPIO_NOPULL;
+  g.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &g);
+}
+
+static void rt_start(void) { rt_sda(1); rt_scl_release(); rt_sda(0); rt_scl(0); }
+static void rt_stop(void)  { rt_sda(0); rt_scl_release(); rt_sda(1); }
+
+static int rt_wb(uint8_t b)   /* 1 = ACK */
+{
+  for (int i = 0; i < 8; i++) {
+    rt_sda((b & 0x80) ? 1 : 0);
+    rt_scl_release();
+    rt_scl(0);
+    b <<= 1;
+  }
+  rt_sda(1);
+  rt_scl_release();
+  int ack = !rt_rd();
+  rt_scl(0);
+  return ack;
+}
+
+static uint8_t rt_rb(int ack)
+{
+  uint8_t b = 0;
+  rt_sda(1);
+  for (int i = 0; i < 8; i++) {
+    rt_scl_release();
+    b = (uint8_t)((b << 1) | (rt_rd() ? 1 : 0));
+    rt_scl(0);
+  }
+  rt_sda(ack ? 0 : 1);
+  rt_scl_release();
+  rt_scl(0);
+  rt_sda(1);
+  return b;
+}
+
+static int rt_probe(uint8_t a7)
+{
+  rt_start();
+  int ack = rt_wb((uint8_t)(a7 << 1));
+  rt_stop();
+  return ack;
+}
+
+static int rt_read(uint8_t reg, uint8_t *buf, int n)
+{
+  rt_start();
+  if (!rt_wb(0x68 << 1)) { rt_stop(); return 0; }
+  if (!rt_wb(reg))       { rt_stop(); return 0; }
+  rt_start();
+  if (!rt_wb((0x68 << 1) | 1)) { rt_stop(); return 0; }
+  for (int i = 0; i < n; i++) buf[i] = rt_rb(i < n - 1);
+  rt_stop();
+  return 1;
+}
+
+static int rt_write(uint8_t reg, const uint8_t *buf, int n)
+{
+  rt_start();
+  if (!rt_wb(0x68 << 1)) { rt_stop(); return 0; }
+  if (!rt_wb(reg))       { rt_stop(); return 0; }
+  for (int i = 0; i < n; i++) { if (!rt_wb(buf[i])) { rt_stop(); return 0; } }
+  rt_stop();
+  return 1;
+}
+
+static uint8_t rt_b2d(uint8_t b) { return (uint8_t)((b >> 4) * 10 + (b & 0x0F)); }
+static uint8_t rt_d2b(uint8_t d) { return (uint8_t)(((d / 10) << 4) | (d % 10)); }
+
+static uint64_t rt_key(uint8_t y, uint8_t mo, uint8_t d, uint8_t h, uint8_t mi, uint8_t s)
+{
+  return ((((((uint64_t)y * 100 + mo) * 100 + d) * 100 + h) * 100 + mi) * 100 + s);
+}
+
+#if RTC_TEST
+/* PC13 aktywna stanem niskim. Cykl 3 s: 0-600 ms dlugie swiatlo (start), od 1300 ms wzor:
+   1 wolne = brak ACK z 0x68 i 0x57
+   3 szybkie = tylko EEPROM 0x57 (DS3231 nie odpowiada)
+   2 szybkie = DS3231 chodzi, czas zachowany (nie ustawialem go przy tym starcie)
+   4 szybkie = czas ustawiony z czasu kompilacji przy tym starcie (pierwszy raz albo bateria padla)
+   5 szybkich = DS3231 odpowiada, ale sekundy nie przyrastaja (oscylator stoi) */
+static void rtc_test_step(void)
+{
+  static uint32_t cyc0 = 0;
+  static uint8_t init = 0, code = 1, setnow = 0, sampB = 0, secA = 0xFF;
+  uint32_t now = HAL_GetTick();
+
+  if (!init) { init = 1; cyc0 = now - 3000U; rt_init(); }
+
+  if ((uint32_t)(now - cyc0) >= 3000U) {
+    cyc0 = now;
+    sampB = 0;
+    secA = 0xFF;
+    if (!rt_probe(0x68)) {
+      code = rt_probe(0x57) ? 3 : 1;
+    } else {
+      uint8_t r[7], st = 0;
+      if (!rt_read(0x00, r, 7) || !rt_read(0x0F, &st, 1)) {
+        code = 1;
+      } else {
+        uint8_t h12 = (r[2] & 0x40) ? 1 : 0;
+        uint64_t k = rt_key(rt_b2d(r[6]), rt_b2d(r[5] & 0x1F), rt_b2d(r[4]),
+                            rt_b2d(r[2] & 0x3F), rt_b2d(r[1]), rt_b2d(r[0] & 0x7F));
+        uint64_t kb = rt_key(RTC_BUILD_Y, RTC_BUILD_MO, RTC_BUILD_D,
+                             RTC_BUILD_H, RTC_BUILD_MI, RTC_BUILD_S);
+        if ((st & 0x80) || h12 || k < kb) {
+          uint8_t w[7] = { rt_d2b(RTC_BUILD_S), rt_d2b(RTC_BUILD_MI), rt_d2b(RTC_BUILD_H),
+                           RTC_BUILD_DOW, rt_d2b(RTC_BUILD_D), rt_d2b(RTC_BUILD_MO),
+                           rt_d2b(RTC_BUILD_Y) };
+          rt_write(0x00, w, 7);
+          st &= (uint8_t)~0x80;
+          rt_write(0x0F, &st, 1);
+          setnow = 1;
+          rt_read(0x00, r, 7);
+        }
+        secA = (uint8_t)(r[0] & 0x7F);
+        code = setnow ? 4 : 2;
+      }
+    }
+  }
+
+  uint32_t t = now - cyc0;
+
+  if (!sampB && t >= 1200U && secA != 0xFF) {
+    uint8_t r[7];
+    sampB = 1;
+    if (rt_read(0x00, r, 7) && (uint8_t)(r[0] & 0x7F) == secA) code = 5;
+  }
+
+  int on = 0;
+  if (t < 600U) on = 1;
+  else if (t >= 1300U) {
+    uint32_t u = t - 1300U;
+    if (code == 1) on = (u < 700U);
+    else { uint32_t k = u / 300U; on = (k < code && (u % 300U) < 120U); }
+  }
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}
+#endif /* RTC_TEST */
+
+/* ===== RTC: raz na sekunde TIME=RRRR-MM-DD GG:MM:SS do ekranu (TIME=-- gdy blad) ===== */
+static void rtc_app_step(void)
+{
+#if !RTC_TEST
+  static uint32_t t0 = 0;
+  static uint8_t init = 0;
+  uint32_t now = HAL_GetTick();
+  if (!init) { init = 1; rt_init(); t0 = now - 1000U; }
+  if ((uint32_t)(now - t0) < 1000U) return;
+  if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_RXNE)) return;
+  t0 = now;
+  uint8_t r[7];
+  char t[40];
+  if (rt_read(0x00, r, 7) && !(r[2] & 0x40)) {
+    snprintf(t, sizeof(t), "TIME=20%02u-%02u-%02u %02u:%02u:%02u\n",
+             (unsigned)rt_b2d(r[6]), (unsigned)rt_b2d(r[5] & 0x1F), (unsigned)rt_b2d(r[4]),
+             (unsigned)rt_b2d(r[2] & 0x3F), (unsigned)rt_b2d(r[1]), (unsigned)rt_b2d(r[0] & 0x7F));
+  } else {
+    snprintf(t, sizeof(t), "TIME=--\n");
+  }
+  tx_line(t);
+#endif
+}
+
 
 /* USER CODE END 4 */
 
