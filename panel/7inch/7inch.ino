@@ -3,7 +3,7 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-// VERSIOION BP4768
+// VERSIOION BP4770
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
@@ -989,10 +989,185 @@ static void setTick(lv_timer_t *t)
     lv_obj_add_flag(setToast, LV_OBJ_FLAG_HIDDEN);
 }
 
+/* ===== PATCH-RAPORTY: ekran raportow (dane liczy i trzyma wylacznie STM) ===== */
+static lv_obj_t *repBtn = NULL, *repRoot = NULL, *repTabBtn[3] = {NULL, NULL, NULL};
+static lv_obj_t *repListBox = NULL, *repLblD = NULL, *repLblV = NULL, *repSumLbl = NULL, *repClrLbl = NULL;
+static char     repTab = 'D';
+static String   repRowsD, repRowsV;
+static uint32_t repSumMl = 0, repUndatedMl = 0, repLastAct = 0, repClrT0 = 0;
+static bool     repOpen = false;
+
+static void repFmtL(char *o, size_t n, uint32_t ml)
+{
+  uint32_t dl = (ml + 50U) / 100U;
+  snprintf(o, n, "%lu,%lu l", (unsigned long)(dl / 10U), (unsigned long)(dl % 10U));
+}
+
+static void repTabPaint(void)
+{
+  const char tc[3] = {'D', 'W', 'M'};
+  for (int i = 0; i < 3; i++)
+    if (repTabBtn[i]) lv_obj_set_style_bg_color(repTabBtn[i], lv_color_hex(tc[i] == repTab ? 0x2B5A8C : 0x2B3A4D), 0);
+}
+
+static void repShow(const char *a, const char *b)
+{
+  lv_label_set_text(repLblD, a);
+  lv_label_set_text(repLblV, b);
+  lv_obj_scroll_to_y(repListBox, 0, LV_ANIM_OFF);
+}
+
+static void repRequest(void)
+{
+  repRowsD = ""; repRowsV = ""; repSumMl = 0; repUndatedMl = 0;
+  repShow("Wczytywanie...", "");
+  lv_label_set_text(repSumLbl, "");
+  STM32Serial.print(String("REP=") + String(repTab) + "\n");
+}
+
+static void repHide(void)
+{
+  if (repRoot) lv_obj_add_flag(repRoot, LV_OBJ_FLAG_HIDDEN);
+  repOpen = false;
+}
+
+static void repCloseCb(lv_event_t *e) { (void)e; repHide(); }
+
+static void repOpenCb(lv_event_t *e)
+{
+  (void)e;
+  if (uiStateIdx != 0 || !repRoot) return;
+  lv_obj_move_foreground(repRoot);
+  lv_obj_clear_flag(repRoot, LV_OBJ_FLAG_HIDDEN);
+  repOpen = true;
+  repLastAct = millis();
+  repTabPaint();
+  repRequest();
+}
+
+static void repTabCb(lv_event_t *e)
+{
+  repTab = (char)(intptr_t)lv_event_get_user_data(e);
+  repLastAct = millis();
+  repTabPaint();
+  repRequest();
+}
+
+static void repClrCb(lv_event_t *e)
+{
+  (void)e;
+  repLastAct = millis();
+  if (repClrT0 != 0 && (uint32_t)(millis() - repClrT0) < 4000UL) {
+    STM32Serial.print("RREP\n");
+    repClrT0 = 0;
+    lv_label_set_text(repClrLbl, "KASUJ");
+  } else {
+    repClrT0 = millis();
+    lv_label_set_text(repClrLbl, "NA PEWNO?");
+  }
+}
+
+static void repTick(lv_timer_t *t)
+{
+  (void)t;
+  if (!repRoot) return;
+  if (repClrT0 != 0 && (uint32_t)(millis() - repClrT0) >= 4000UL) {
+    repClrT0 = 0;
+    lv_label_set_text(repClrLbl, "KASUJ");
+  }
+  if (repOpen && (uiStateIdx != 0 || (uint32_t)(millis() - repLastAct) > 60000UL)) repHide();
+}
+
+/* wywolywane pod lvgl_port_lock; zwraca true gdy linia byla raportowa */
+static bool repHandleLine(const char *s)
+{
+  if (strncmp(s, "RP", 2) != 0) return false;
+  if (!repRoot || !repOpen) return true;
+  if (!strncmp(s, "RPN", 3)) {
+    repShow("BRAK DATY", "");
+    lv_label_set_text(repSumLbl, "Ustaw zegar w STM");
+  } else if (!strncmp(s, "RPC", 3)) {
+    repRequest();
+  } else if (!strncmp(s, "RPH=", 4)) {
+    const char *c = strchr(s + 4, ',');
+    repRowsD = ""; repRowsV = ""; repSumMl = 0;
+    repUndatedMl = c ? strtoul(c + 1, NULL, 10) : 0;
+  } else if (!strncmp(s, "RPL=", 4)) {
+    String r(s + 4);
+    int c1 = r.indexOf(','), c2 = r.indexOf(',', c1 + 1);
+    if (c1 < 0 || c2 < 0) return true;
+    String d = r.substring(c1 + 1, c2), o;
+    uint32_t ml = strtoul(r.c_str() + c2 + 1, NULL, 10);
+    char v[24];
+    if (d.length() == 10)     o = d.substring(8, 10) + "." + d.substring(5, 7) + "." + d.substring(0, 4);
+    else if (d.length() == 7) o = d.substring(5, 7) + "." + d.substring(0, 4);
+    else                      o = d;
+    if (r[0] == 'W') o = "od " + o;
+    repFmtL(v, sizeof(v), ml);
+    repRowsD += o + "\n";
+    repRowsV += String(v) + "\n";
+    repSumMl += ml;
+  } else if (!strncmp(s, "RPE=", 4)) {
+    char v[24], t[64];
+    const char *lab = (s[4] == 'W') ? "Suma 12 tyg.: " : (s[4] == 'M') ? "Suma 12 mies.: " : "Suma 31 dni: ";
+    if (repRowsD.length() == 0) { repShow("Brak danych", ""); lv_label_set_text(repSumLbl, ""); return true; }
+    repShow(repRowsD.c_str(), repRowsV.c_str());
+    repFmtL(v, sizeof(v), repSumMl);
+    snprintf(t, sizeof(t), "%s%s", lab, v);
+    lv_label_set_text(repSumLbl, t);
+  }
+  return true;
+}
+
+static void repBuild(lv_obj_t *parent)
+{
+  const char *tn[3] = {"DZIEN", "TYDZIEN", "MIESIAC"};
+  const char tc[3]  = {'D', 'W', 'M'};
+  repBtn = setMkBtn(parent, "RAP", &lib_bold_32, 644, 4, 78, 64, repOpenCb, NULL);
+
+  repRoot = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(repRoot);
+  lv_obj_set_size(repRoot, 800, 480);
+  lv_obj_set_pos(repRoot, 0, 0);
+  lv_obj_set_style_bg_opa(repRoot, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(repRoot, lv_color_hex(0x101820), 0);
+  lv_obj_clear_flag(repRoot, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *bar = lv_obj_create(repRoot);
+  lv_obj_remove_style_all(bar);
+  lv_obj_set_size(bar, 800, 72);
+  lv_obj_set_pos(bar, 0, 0);
+  lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(bar, lv_color_hex(0x1F2A36), 0);
+  lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+  uiMkLabel(bar, &lib_bold_48, 0xFFFFFF, "RAPORTY", 20, 8);
+  setMkBtn(bar, "ZAMKNIJ", &lib_bold_32, 590, 8, 190, 56, repCloseCb, NULL);
+
+  for (int i = 0; i < 3; i++)
+    repTabBtn[i] = setMkBtn(repRoot, tn[i], &lib_bold_32, 20 + i * 260, 84, 240, 56, repTabCb, (void *)(intptr_t)tc[i]);
+
+  repListBox = lv_obj_create(repRoot);
+  lv_obj_remove_style_all(repListBox);
+  lv_obj_set_size(repListBox, 760, 250);
+  lv_obj_set_pos(repListBox, 20, 150);
+  repLblD = uiMkLabel(repListBox, &lib_bold_32, 0xFFFFFF, "", 0, 0);
+  repLblV = uiMkLabel(repListBox, &lib_bold_32, 0x9FD3FF, "", 380, 0);
+  lv_obj_set_width(repLblV, 380);
+  lv_obj_set_style_text_align(repLblV, LV_TEXT_ALIGN_RIGHT, 0);
+
+  repSumLbl = uiMkLabel(repRoot, &lib_bold_32, 0xF2B600, "", 20, 420);
+  lv_obj_t *cb = setMkBtn(repRoot, "KASUJ", &lib_bold_32, 590, 412, 190, 56, repClrCb, NULL);
+  repClrLbl = lv_obj_get_child(cb, 0);
+
+  lv_obj_add_flag(repRoot, LV_OBJ_FLAG_HIDDEN);
+  lv_timer_create(repTick, 500, NULL);
+}
+
 static void setBuild(lv_obj_t *parent)
 {
   setLoad();
   gearBuild(parent);
+  repBuild(parent);   /* PATCH-RAPORTY */
   lv_timer_create(setTick, 200, NULL);
 }
 /* ===== PATCH-ETAP5B ===== */
@@ -1101,7 +1276,7 @@ void readStm32Response()
                 lastRx = millis();
                 linkOk = true;
                 lvgl_port_lock(-1);
-                uiHandleLine(response.c_str());
+                if (!repHandleLine(response.c_str())) uiHandleLine(response.c_str());   /* PATCH-RAPORTY */
                 lvgl_port_unlock();
             }
             response = "";

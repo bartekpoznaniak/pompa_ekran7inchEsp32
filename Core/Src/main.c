@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP4768
+  * BP4770
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -78,6 +78,25 @@
 #define NV_VER         1
 #define NV_DOSE_MAX    6
 #define PPL_DEFAULT_MILLI 12000UL   /* 12,000 imp/l (YF-DN50) - do kalibracji */
+
+/* PATCH-RAPORTY PD: dzienniki raportow we flash (rekord 8 B; .ld: FLASH LENGTH = 50K) */
+#define RL_REC_SZ   8UL
+#define RL_PAGE_SZ  1024UL
+#define RL_SLOTS    128
+#define TD_BASE     0x0800C800UL   /* biezacy dzien (2 strony) */
+#define TD_PAGES    2
+#define DY_BASE     0x0800D000UL   /* dni (8 stron) */
+#define DY_PAGES    8
+#define MO_BASE     0x0800F000UL   /* miesiace (2 strony) */
+#define MO_PAGES    2
+
+typedef struct __attribute__((packed)) {
+  uint16_t date;                    /* (rok<<9)|(mies<<5)|dzien, rok = RR od 2000; dla miesiaca dzien = 0 */
+  uint32_t ml;
+  uint16_t crc;
+} RlRec_t;
+_Static_assert(sizeof(RlRec_t) == 8, "RlRec_t musi miec 8 B");
+typedef struct { uint32_t base; uint8_t pages; } RlReg_t;
 
 typedef struct { GPIO_TypeDef *p; uint16_t n; } Pin_t;
 
@@ -540,7 +559,7 @@ static int nv_image_ok(void)
 {
   if (&_sidata == 0 || &_sdata == 0 || &_edata == 0) return 1;  /* brak symboli: nie sprawdzam */
   uint32_t end = (uint32_t)&_sidata + ((uint32_t)&_edata - (uint32_t)&_sdata);
-  return end <= NV_BASE;
+  return end <= TD_BASE;   /* PATCH-RAPORTY */
 }
 
 static int nv_erase(int pg)
@@ -658,6 +677,295 @@ static void send_cmp(void)
   tx_line(t);
 }
 
+/* ================= PATCH-RAPORTY: dziennik dzienny i miesieczny we flash ================= */
+static const RlReg_t RL_TD = { TD_BASE, TD_PAGES };
+static const RlReg_t RL_DY = { DY_BASE, DY_PAGES };
+static const RlReg_t RL_MO = { MO_BASE, MO_PAGES };
+static uint16_t rep_cur_date;                 /* 0 = brak waznej daty z RTC */
+static uint16_t rep_today_date;
+static uint32_t rep_today_ml, rep_undated_ml;
+static int busy(void);
+
+#define RD_Y(d) ((int)((d) >> 9))
+#define RD_M(d) ((int)(((d) >> 5) & 15))
+#define RD_D(d) ((int)((d) & 31))
+
+static uint16_t rd_make(int y, int m, int d) { return (uint16_t)((y << 9) | (m << 5) | d); }
+
+static int rd_mdays(int y, int m)
+{
+  static const uint8_t md[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  return md[m - 1] + ((m == 2 && (y % 4) == 0) ? 1 : 0);
+}
+
+static int32_t rd_dn(int y, int m, int d)     /* dni od 2000-01-01 */
+{
+  static const uint16_t cum[12] = {0,31,59,90,120,151,181,212,243,273,304,334};
+  return (int32_t)y * 365 + (y + 3) / 4 + cum[m - 1] + (d - 1) + ((m > 2 && (y % 4) == 0) ? 1 : 0);
+}
+
+static uint16_t rd_from_dn(int32_t n)
+{
+  int y = 0, m = 1;
+  if (n < 0) return 0;
+  while (y < 99) { int len = 365 + (((y % 4) == 0) ? 1 : 0); if (n < len) break; n -= len; y++; }
+  while (m < 12) { int dl = rd_mdays(y, m); if (n < dl) break; n -= dl; m++; }
+  return rd_make(y, m, (int)n + 1);
+}
+
+static const RlRec_t *rl_slot(const RlReg_t *g, int pg, int s)
+{
+  return (const RlRec_t *)(g->base + (uint32_t)pg * RL_PAGE_SZ + (uint32_t)s * RL_REC_SZ);
+}
+
+static int rl_blank(const RlRec_t *r)
+{
+  const uint16_t *w = (const uint16_t *)r;
+  return w[0] == 0xFFFF && w[1] == 0xFFFF && w[2] == 0xFFFF && w[3] == 0xFFFF;
+}
+
+static int rl_valid(const RlRec_t *r)
+{
+  return r->date != 0 && r->date != 0xFFFF && crc16((const uint8_t *)r, 6) == r->crc;
+}
+
+static int rl_newer(const RlRec_t *a, const RlRec_t *b)
+{
+  return a->date > b->date || (a->date == b->date && a->ml > b->ml);
+}
+
+static int rl_page_blank(const RlReg_t *g, int pg)
+{
+  for (int s = 0; s < RL_SLOTS; s++) if (!rl_blank(rl_slot(g, pg, s))) return 0;
+  return 1;
+}
+
+static int rl_in(uint32_t a, uint32_t len)
+{
+  return a >= TD_BASE && (a + len) <= (MO_BASE + (uint32_t)MO_PAGES * RL_PAGE_SZ);
+}
+
+static int rl_erase(uint32_t a)
+{
+  FLASH_EraseInitTypeDef e;
+  uint32_t perr = 0xFFFFFFFFU;
+  HAL_StatusTypeDef rs;
+  if (!rl_in(a, RL_PAGE_SZ)) return 0;
+  memset(&e, 0, sizeof(e));
+  e.TypeErase = FLASH_TYPEERASE_PAGES;
+  e.PageAddress = a;
+  e.NbPages = 1;
+  HAL_FLASH_Unlock();
+  rs = HAL_FLASHEx_Erase(&e, &perr);
+  HAL_FLASH_Lock();
+  return rs == HAL_OK && perr == 0xFFFFFFFFU;
+}
+
+static int rl_prog(uint32_t a, const void *src, uint32_t len)
+{
+  const uint8_t *s = (const uint8_t *)src;
+  int ok = 1;
+  if (!rl_in(a, len) || (a & 1U) || (len & 1U)) return 0;
+  HAL_FLASH_Unlock();
+  for (uint32_t i = 0; i < len; i += 2) {
+    uint16_t hw = (uint16_t)(s[i] | ((uint16_t)s[i + 1] << 8));
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, a + i, hw) != HAL_OK) { ok = 0; break; }
+  }
+  HAL_FLASH_Lock();
+  return ok && memcmp((const void *)a, src, len) == 0;
+}
+
+static int rl_newest(const RlReg_t *g, int *bp, int *bs)
+{
+  int f = 0;
+  const RlRec_t *b = 0;
+  for (int pg = 0; pg < g->pages; pg++)
+    for (int s = 0; s < RL_SLOTS; s++) {
+      const RlRec_t *r = rl_slot(g, pg, s);
+      if (rl_valid(r) && (!f || rl_newer(r, b))) { f = 1; b = r; *bp = pg; *bs = s; }
+    }
+  return f;
+}
+
+/* 0 = OK, <0 = blad. Zapis tylko przy wylaczonej pompie i sprawnej pamieci. */
+static int rl_append(const RlReg_t *g, uint16_t date, uint32_t ml)
+{
+  int pg = 0, sl = 0, tp, ts;
+  RlRec_t rec;
+  if (!nv_enabled) return -1;
+  if (pump_on) return -2;
+  if (rl_newest(g, &pg, &sl)) {
+    tp = pg; ts = sl + 1;
+    while (ts < RL_SLOTS && !rl_blank(rl_slot(g, tp, ts))) ts++;
+    if (ts >= RL_SLOTS) {
+      tp = (pg + 1) % g->pages; ts = 0;
+      if (!rl_page_blank(g, tp) && !rl_erase(g->base + (uint32_t)tp * RL_PAGE_SZ)) return -3;
+    }
+  } else {
+    tp = 0; ts = 0;
+    if (!rl_page_blank(g, 0) && !rl_erase(g->base)) return -3;
+  }
+  rec.date = date; rec.ml = ml;
+  rec.crc = crc16((const uint8_t *)&rec, 6);
+  if (!rl_prog((uint32_t)rl_slot(g, tp, ts), &rec, sizeof(rec))) return -4;
+  return 0;
+}
+
+static int rep_dy_has(uint16_t date)
+{
+  for (int pg = 0; pg < DY_PAGES; pg++)
+    for (int s = 0; s < RL_SLOTS; s++) {
+      const RlRec_t *r = rl_slot(&RL_DY, pg, s);
+      if (r->date == date && rl_valid(r)) return 1;
+    }
+  return 0;
+}
+
+static uint32_t rep_day_ml(uint16_t date)
+{
+  if (date == 0) return 0;
+  if (date == rep_today_date) return rep_today_ml;
+  for (int pg = 0; pg < DY_PAGES; pg++)
+    for (int s = 0; s < RL_SLOTS; s++) {
+      const RlRec_t *r = rl_slot(&RL_DY, pg, s);
+      if (r->date == date && rl_valid(r)) return r->ml;
+    }
+  return 0;
+}
+
+static uint32_t rep_month_days(int y, int m)
+{
+  uint32_t sum = 0;
+  for (int pg = 0; pg < DY_PAGES; pg++)
+    for (int s = 0; s < RL_SLOTS; s++) {
+      const RlRec_t *r = rl_slot(&RL_DY, pg, s);
+      if (r->date != 0xFFFF && RD_Y(r->date) == y && RD_M(r->date) == m && rl_valid(r)) sum += r->ml;
+    }
+  if (rep_today_date && RD_Y(rep_today_date) == y && RD_M(rep_today_date) == m && !rep_dy_has(rep_today_date))
+    sum += rep_today_ml;
+  return sum;
+}
+
+static int rep_mo_get(uint16_t key, uint32_t *ml)
+{
+  for (int pg = 0; pg < MO_PAGES; pg++)
+    for (int s = 0; s < RL_SLOTS; s++) {
+      const RlRec_t *r = rl_slot(&RL_MO, pg, s);
+      if (r->date == key && rl_valid(r)) { *ml = r->ml; return 1; }
+    }
+  return 0;
+}
+
+static uint32_t rep_month_ml(int y, int m)
+{
+  uint32_t v;
+  if (rep_cur_date && RD_Y(rep_cur_date) == y && RD_M(rep_cur_date) == m) return rep_month_days(y, m);
+  if (rep_mo_get(rd_make(y, m, 0), &v)) return v;
+  return rep_month_days(y, m);
+}
+
+static void rep_close_month(uint16_t od)
+{
+  uint32_t v, sum;
+  uint16_t key = rd_make(RD_Y(od), RD_M(od), 0);
+  if (rep_mo_get(key, &v)) return;
+  sum = rep_month_days(RD_Y(od), RD_M(od));
+  if (sum) rl_append(&RL_MO, key, sum);
+}
+
+/* zmiana dnia: zamknij poprzedni dzien (i miesiac) w dzienniku; dni bez pompowania nie zajmuja miejsca */
+static void rep_roll(void)
+{
+  uint16_t od;
+  if (!rep_cur_date || busy()) return;
+  if (rep_today_date == 0) { rep_today_date = rep_cur_date; rep_today_ml = 0; return; }
+  if (rep_cur_date <= rep_today_date) return;
+  od = rep_today_date;
+  if (rep_today_ml && !rep_dy_has(od) && rl_append(&RL_DY, od, rep_today_ml) != 0) return;   /* ponowi pozniej */
+  if (RD_M(od) != RD_M(rep_cur_date) || RD_Y(od) != RD_Y(rep_cur_date)) rep_close_month(od);
+  rep_today_date = rep_cur_date;
+  rep_today_ml = 0;
+}
+
+static void rep_add(uint32_t ml)
+{
+  if (!rep_cur_date) { rep_undated_ml += ml; return; }
+  rep_roll();
+  if (rep_today_date == 0) rep_today_date = rep_cur_date;
+  rep_today_ml += ml;
+  rl_append(&RL_TD, rep_today_date, rep_today_ml);
+}
+
+static void rep_init(void)
+{
+  int pg = 0, sl = 0;
+  rep_today_date = 0; rep_today_ml = 0; rep_undated_ml = 0;
+  if (rl_newest(&RL_TD, &pg, &sl)) {
+    const RlRec_t *r = rl_slot(&RL_TD, pg, sl);
+    rep_today_date = r->date; rep_today_ml = r->ml;
+  }
+}
+
+static void rep_clear(void)
+{
+  if (busy() || pump_on) { tx_line("ERR=BUSY\r\n"); return; }
+  if (!nv_enabled) { tx_line("ERR=NVWRITE,-1\r\n"); return; }
+  for (int i = 0; i < TD_PAGES; i++) rl_erase(TD_BASE + (uint32_t)i * RL_PAGE_SZ);
+  for (int i = 0; i < DY_PAGES; i++) rl_erase(DY_BASE + (uint32_t)i * RL_PAGE_SZ);
+  for (int i = 0; i < MO_PAGES; i++) rl_erase(MO_BASE + (uint32_t)i * RL_PAGE_SZ);
+  rep_today_date = 0; rep_today_ml = 0; rep_undated_ml = 0;
+  tx_line("RPC=1\r\n");
+}
+
+static void rep_line(char t, uint16_t date, uint32_t ml)
+{
+  char b[48];
+  if (t == 'M') snprintf(b, sizeof(b), "RPL=M,20%02d-%02d,%lu\r\n", RD_Y(date), RD_M(date), (unsigned long)ml);
+  else          snprintf(b, sizeof(b), "RPL=%c,20%02d-%02d-%02d,%lu\r\n", t, RD_Y(date), RD_M(date), RD_D(date), (unsigned long)ml);
+  tx_line(b);
+  HAL_Delay(4);                                  /* ekran ma maly bufor odbiorczy */
+}
+
+/* REP=D (31 dni) / REP=W (12 tygodni, od poniedzialku) / REP=M (12 miesiecy) */
+static void rep_send(char t)
+{
+  char b[40];
+  int cy, cm, cd;
+  int32_t dn;
+  if (t != 'D' && t != 'W' && t != 'M') { tx_line("ERR=ARG\r\n"); return; }
+  if (busy()) { tx_line("ERR=BUSY\r\n"); return; }
+  if (!rep_cur_date) { tx_line("RPN\r\n"); return; }
+  rep_roll();
+  cy = RD_Y(rep_cur_date); cm = RD_M(rep_cur_date); cd = RD_D(rep_cur_date);
+  dn = rd_dn(cy, cm, cd);
+  snprintf(b, sizeof(b), "RPH=%c,%lu\r\n", t, (unsigned long)rep_undated_ml);
+  tx_line(b);
+  HAL_Delay(4);
+  if (t == 'D') {
+    for (int i = 0; i < 31 && dn - i >= 0; i++) {
+      uint16_t d = rd_from_dn(dn - i);
+      rep_line('D', d, rep_day_ml(d));
+    }
+  } else if (t == 'W') {
+    int32_t ws = dn - ((dn + 5) % 7);            /* poniedzialek biezacego tygodnia */
+    for (int i = 0; i < 12 && ws - 7 * i >= 0; i++) {
+      int32_t s = ws - 7 * i;
+      uint32_t sum = 0;
+      for (int k = 0; k < 7 && s + k <= dn; k++) sum += rep_day_ml(rd_from_dn(s + k));
+      rep_line('W', rd_from_dn(s), sum);
+    }
+  } else {
+    int base = cy * 12 + (cm - 1);
+    for (int i = 0; i < 12 && base - i >= 0; i++) {
+      int mm = base - i;
+      rep_line('M', rd_make(mm / 12, mm % 12 + 1, 0), rep_month_ml(mm / 12, mm % 12 + 1));
+    }
+  }
+  snprintf(b, sizeof(b), "RPE=%c\r\n", t);
+  tx_line(b);
+  (void)cd;
+}
+
 /* ================= aplikacja ================= */
 static void app_init(void)
 {
@@ -690,6 +998,7 @@ static void app_init(void)
 
   /* 5) ustawienia z flash */
   nv_load();
+  rep_init();   /* PATCH-RAPORTY */
 }
 
 /* Jesli CubeMX wygeneruje wlasny EXTI15_10_IRQHandler w stm32f1xx_it.c, usun ten ponizej */
@@ -802,6 +1111,7 @@ static void finalize_run(void)
   snprintf(t, sizeof(t), "TOT=%lu\r\n", (unsigned long)cfg.total_ml);
   tx_line(t);
   nv_commit();
+  if (ml) rep_add(ml);   /* PATCH-RAPORTY */
   send_cmp();
 }
 
@@ -978,6 +1288,9 @@ static void app_poll(void)
     }
   }
 
+  { static uint32_t t_roll = 0;                 /* PATCH-RAPORTY: zmiana dnia */
+    if (boot_done && (uint32_t)(now - t_roll) >= 10000U) { t_roll = now; rep_roll(); } }
+
   if (manual_on && (uint32_t)(now - manual_t0) > MANUAL_MAX_MS) {
     pump_set(0); manual_on = 0; tx_line("PUMP=0\r\n");
   }
@@ -1050,6 +1363,10 @@ static void line_cmd(const char *s)
     int on = atoi(s + 8);
     if (on) cfg.spare |= 0x4000U; else cfg.spare &= (uint16_t)~0x4000U;
     nv_commit(); send_cmp();
+  } else if (strncmp(s, "REP=", 4) == 0) {   /* PATCH-RAPORTY */
+    rep_send(s[4]);
+  } else if (strcmp(s, "RREP") == 0) {
+    rep_clear();
   } else if (strcmp(s, "NV") == 0) {
     int pg = 0, sl = 0;
     int f = nv_find_best(&pg, &sl);
@@ -1312,10 +1629,14 @@ static void rtc_app_step(void)
   uint8_t r[7];
   char t[40];
   if (rt_read(0x00, r, 7) && !(r[2] & 0x40)) {
+    { uint8_t yy = rt_b2d(r[6]), mo = rt_b2d(r[5] & 0x1F), dd = rt_b2d(r[4]);   /* PATCH-RAPORTY */
+      rep_cur_date = (yy >= RTC_BUILD_Y && yy <= 99 && mo >= 1 && mo <= 12 && dd >= 1 && dd <= rd_mdays(yy, mo))
+                     ? rd_make(yy, mo, dd) : 0; }
     snprintf(t, sizeof(t), "TIME=20%02u-%02u-%02u %02u:%02u:%02u\n",
              (unsigned)rt_b2d(r[6]), (unsigned)rt_b2d(r[5] & 0x1F), (unsigned)rt_b2d(r[4]),
              (unsigned)rt_b2d(r[2] & 0x3F), (unsigned)rt_b2d(r[1]), (unsigned)rt_b2d(r[0] & 0x7F));
   } else {
+    rep_cur_date = 0;   /* PATCH-RAPORTY */
     snprintf(t, sizeof(t), "TIME=--\n");
   }
   tx_line(t);
