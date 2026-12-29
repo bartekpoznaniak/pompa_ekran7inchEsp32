@@ -162,7 +162,7 @@ static void scrSync();
 static void dosePageRefresh();
 static void setToastShow(const char *t);
 static uint32_t lastRx = 0;
-static uint32_t kImpL = 0;   /* aktualne impulsy / litr */
+static uint32_t kImpMilli = 0;   /* impulsy / litr x1000 */
 static lv_obj_t *cmpValLbl = NULL;
 static lv_obj_t *swCmpAuto = NULL;
 static uint32_t cmpMl = 0;
@@ -447,7 +447,7 @@ static void uiHandleLine(const char *s)
     p = e;
     if (*p != ';') return;
     p++;
-    kImpL = strtoul(p, &e, 10) / 1000U;
+    kImpMilli = strtoul(p, &e, 10);
     p = e;
     if (*p != ';') return;
     p++;
@@ -601,7 +601,9 @@ static void pinStart(int mode)
     lv_label_set_text(pinMsg, "Wpisz GGMM, np. 1405");
   } else if (mode == 4) {
     lv_label_set_text(setTitle, "PRZEPŁYWOMIERZ");
-    snprintf(tt, sizeof(tt), "Aktualnie: %lu imp/l (1..1000000)", (unsigned long)kImpL);
+    snprintf(tt, sizeof(tt), "Teraz: %lu,%03lu imp/l (1,000..1000000,000)",
+             (unsigned long)(kImpMilli / 1000U),
+             (unsigned long)(kImpMilli % 1000U));
     lv_label_set_text(pinMsg, tt);
   } else {
     lv_label_set_text(setTitle, mode == 0 ? "PODAJ PIN" : "NOWY PIN");
@@ -668,20 +670,22 @@ static void pinDone()
     lv_label_set_text(pinMsg, "Zła wartość");
 
   } else if (pinModeUi == 4) {
-    long v = pinBuf.toInt();
-
-    if (v >= 1 && v <= 1000000) {
-      char cmd[32];
-      snprintf(cmd, sizeof(cmd), "SETK=%ld\n", v * 1000L);
-      STM32Serial.print(cmd);
-
-      kImpL = (uint32_t)v;
-      setShow(PG_MENU);
-      setToastShow("Kalibracja zapisana");
-      return;
+    String s = pinBuf;
+    s.replace(",", ".");
+    double imp = s.toDouble();
+    if (imp >= 1.0 && imp <= 1000000.0) {
+      long milli = (long)(imp * 1000.0 + 0.5);
+      if (milli >= 1000 && milli <= 1000000000L) {
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "SETK=%ld\n", milli);
+        STM32Serial.print(cmd);
+        kImpMilli = (uint32_t)milli;
+        setShow(PG_MENU);
+        setToastShow("Kalibracja zapisana");
+        return;
+      }
     }
-
-    lv_label_set_text(pinMsg, "Zła wartość");
+    lv_label_set_text(pinMsg, "Zła wartość (1,000..1000000,000)");
 
   } else if (pinModeUi == 1) {
     pinNew = pinBuf;
@@ -730,12 +734,12 @@ static void pinKeyCb(lv_event_t *e)
     }
 
   } else if (k == 12) {
-    if (pinModeUi == 3 && pinBuf.indexOf(',') < 0 && pinBuf.length() < 7) {
+    if ((pinModeUi == 3 || pinModeUi == 4) && pinBuf.indexOf(',') < 0 && pinBuf.length() < 11) {
       pinBuf += ',';
     }
 
   } else {
-    int maxLen = (pinModeUi == 5) ? 6 : (pinModeUi == 6) ? 4 : (pinModeUi == 4) ? 7 : (pinModeUi == 3) ? 7 : 4;
+    int maxLen = (pinModeUi == 5) ? 6 : (pinModeUi == 6) ? 4 : (pinModeUi == 4) ? 11 : (pinModeUi == 3) ? 7 : 4;
 
     if ((int)pinBuf.length() < maxLen) {
       pinBuf += (char)('0' + k);
