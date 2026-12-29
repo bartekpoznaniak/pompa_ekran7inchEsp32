@@ -11,3 +11,4 @@ Release/
 *.bak
 .settings/
 panel/**/build/ 
+panel/blad.jpg

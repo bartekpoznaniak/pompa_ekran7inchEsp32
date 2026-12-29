@@ -5,7 +5,7 @@
   * @brief          : Main program body
   ******************************************************************************
   * @attention
-  * BP4770
+  * BP477
   * Copyright (c) 2026 STMicroelectronics.
   * All rights reserved.
   *
@@ -169,6 +169,7 @@ static void MX_TIM3_Init(void);
 static void rtc_test_step(void);
 #endif
 static void rtc_app_step(void);
+static int  rtc_set_dt(int yy, int mo, int dd, int hh, int mi);   /* PATCH-ZEGAR */
 static void handle_cmd(UART_HandleTypeDef *h, uint8_t c);
 
 /* PATCH-ETAP1 PFP */
@@ -1367,6 +1368,18 @@ static void line_cmd(const char *s)
     rep_send(s[4]);
   } else if (strcmp(s, "RREP") == 0) {
     rep_clear();
+  } else if (strncmp(s, "SETT=", 5) == 0) {   /* PATCH-ZEGAR: SETT=RRMMDDGGMM */
+    int ok = (strlen(s) == 15), v[5] = {0, 0, 0, 0, 0};
+    for (int i = 0; ok && i < 10; i++) if (s[5 + i] < '0' || s[5 + i] > '9') ok = 0;
+    if (ok) for (int i = 0; i < 5; i++) v[i] = (s[5 + 2 * i] - '0') * 10 + (s[6 + 2 * i] - '0');
+    if (!ok || v[0] < RTC_BUILD_Y || v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > rd_mdays(v[0], v[1]) || v[3] > 23 || v[4] > 59)
+      tx_line("ERR=ARG\r\n");
+    else if (busy()) tx_line("ERR=BUSY\r\n");
+    else {
+      int r = rtc_set_dt(v[0], v[1], v[2], v[3], v[4]);
+      snprintf(t, sizeof(t), "ACK=SETT,%d\r\n", r);
+      tx_line(t);
+    }
   } else if (strcmp(s, "NV") == 0) {
     int pg = 0, sl = 0;
     int f = nv_find_best(&pg, &sl);
@@ -1643,6 +1656,27 @@ static void rtc_app_step(void)
 #endif
 }
 
+
+/* PATCH-ZEGAR: ustawienie zegara DS3231 (24 h, sekundy = 0) i wyczyszczenie flagi OSF */
+static int rtc_set_dt(int yy, int mo, int dd, int hh, int mi)
+{
+  uint8_t w[7], r[7], st = 0;
+  int32_t dn = rd_dn(yy, mo, dd);
+  w[0] = 0;
+  w[1] = rt_d2b((uint8_t)mi);
+  w[2] = rt_d2b((uint8_t)hh);
+  w[3] = (uint8_t)((dn + 5) % 7 + 1);          /* 1 = poniedzialek */
+  w[4] = rt_d2b((uint8_t)dd);
+  w[5] = rt_d2b((uint8_t)mo);
+  w[6] = rt_d2b((uint8_t)yy);
+  if (!rt_write(0x00, w, 7)) return 0;
+  if (rt_read(0x0F, &st, 1) && (st & 0x80)) { st &= (uint8_t)~0x80; rt_write(0x0F, &st, 1); }
+  if (!rt_read(0x00, r, 7)) return 0;
+  if (rt_b2d(r[6]) != yy || rt_b2d(r[5] & 0x1F) != mo) return 0;
+  rep_cur_date = rd_make(yy, mo, dd);
+  if (rep_today_date > rep_cur_date && rep_today_ml == 0) rep_today_date = rep_cur_date;
+  return 1;
+}
 
 /* USER CODE END 4 */
 

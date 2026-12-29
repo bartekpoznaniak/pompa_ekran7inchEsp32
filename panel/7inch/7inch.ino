@@ -3,7 +3,7 @@
  #include <Waveshare_ST7262_LVGL.h>
  #include <lvgl.h>
  //#include <demos/lv_demos.h>
-// VERSIOION BP4770
+// VERSIOION BP477
  HardwareSerial STM32Serial(1);
  lv_obj_t *lblStm;
  lv_obj_t *lblEnc;
@@ -566,6 +566,12 @@ static void pinDraw()
     }
   } else {
     t = pinBuf;
+    if (pinModeUi == 5 || pinModeUi == 6) {   /* PATCH-ZEGAR */
+      String o = (pinModeUi == 5) ? "--.--.--" : "--:--";
+      int k = 0;
+      for (int i = 0; i < (int)o.length() && k < (int)pinBuf.length(); i++) if (o[i] == '-') o.setCharAt(i, pinBuf[k++]);
+      t = o;
+    } else
     if (!t.length()) t = "-";
   }
 
@@ -587,6 +593,12 @@ static void pinStart(int mode)
     snprintf(tt, sizeof(tt), "DOZA %d", doseEditIdx + 1);
     lv_label_set_text(setTitle, tt);
     lv_label_set_text(pinMsg, "Podaj litry: 0,1 .. 6553,5");
+  } else if (mode == 5) {                       /* PATCH-ZEGAR */
+    lv_label_set_text(setTitle, "DATA");
+    lv_label_set_text(pinMsg, "Wpisz DDMMRR, np. 111226");
+  } else if (mode == 6) {
+    lv_label_set_text(setTitle, "GODZINA");
+    lv_label_set_text(pinMsg, "Wpisz GGMM, np. 1405");
   } else if (mode == 4) {
     lv_label_set_text(setTitle, "PRZEPŁYWOMIERZ");
     snprintf(tt, sizeof(tt), "Aktualnie: %lu imp/l (1..1000000)", (unsigned long)kImpL);
@@ -600,6 +612,8 @@ static void pinStart(int mode)
 }
 
 
+static String pinYmdHold;   /* PATCH-ZEGAR */
+
 static void pinDone()
 {
   if (pinModeUi == 0) {
@@ -612,6 +626,30 @@ static void pinDone()
 
     lv_label_set_text(pinMsg, "Błędny PIN");
 
+  } else if (pinModeUi == 5) {                  /* PATCH-ZEGAR: data DDMMRR */
+    int dd = pinBuf.substring(0, 2).toInt(), mo = pinBuf.substring(2, 4).toInt(), yy = pinBuf.substring(4, 6).toInt();
+    static const int md[12] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (yy >= 26 && mo >= 1 && mo <= 12 && dd >= 1 && dd <= md[mo - 1] && !(mo == 2 && dd == 29 && (yy % 4) != 0)) {
+      char b[12];
+      snprintf(b, sizeof(b), "%02d%02d%02d", yy, mo, dd);
+      pinYmdHold = b;
+      pinStart(6);
+      return;
+    }
+    lv_label_set_text(pinMsg, "Błędna data");
+  } else if (pinModeUi == 6) {                  /* godzina GGMM */
+    int hh = pinBuf.substring(0, 2).toInt(), mi = pinBuf.substring(2, 4).toInt();
+    if (hh <= 23 && mi <= 59 && pinYmdHold.length() == 6) {
+      char b[24];
+      snprintf(b, sizeof(b), "%02d%02d", hh, mi);
+      STM32Serial.print("SETT=" + pinYmdHold + String(b) + "\n");
+      pinBuf = "";
+      pinDraw();
+      setShow(PG_MENU);
+      setToastShow("Zegar ustawiony");
+      return;
+    }
+    lv_label_set_text(pinMsg, "Błędna godzina");
   } else if (pinModeUi == 3) {
     String s = pinBuf;
     s.replace(",", ".");
@@ -679,7 +717,9 @@ static void pinKeyCb(lv_event_t *e)
     if (pinBuf.length()) pinBuf = pinBuf.substring(0, pinBuf.length() - 1);
 
   } else if (k == 11) {
-    if (pinModeUi == 3 || pinModeUi == 4) {
+    if (pinModeUi == 5 || pinModeUi == 6) {   /* PATCH-ZEGAR */
+      if ((int)pinBuf.length() == (pinModeUi == 5 ? 6 : 4)) { pinDone(); return; }
+    } else if (pinModeUi == 3 || pinModeUi == 4) {
       if (pinBuf.length()) {
         pinDone();
         return;
@@ -695,7 +735,7 @@ static void pinKeyCb(lv_event_t *e)
     }
 
   } else {
-    int maxLen = (pinModeUi == 4) ? 7 : (pinModeUi == 3) ? 7 : 4;
+    int maxLen = (pinModeUi == 5) ? 6 : (pinModeUi == 6) ? 4 : (pinModeUi == 4) ? 7 : (pinModeUi == 3) ? 7 : 4;
 
     if ((int)pinBuf.length() < maxLen) {
       pinBuf += (char)('0' + k);
@@ -722,6 +762,7 @@ static void setBackCb(lv_event_t *e)
   else if (setCur == PG_PIN) {
     if (pinModeUi == 0) setClose();
     else if (pinModeUi == 3) { doseEditIdx = -1; setShow(PG_DOSE); }
+    else if (pinModeUi == 5 || pinModeUi == 6) setShow(PG_MENU);   /* PATCH-ZEGAR */
     else setShow(PG_PASS);
   }
   else setShow(PG_MENU);
@@ -736,6 +777,7 @@ static void setMenuCb(lv_event_t *e)
   else if (i == 4) { STM32Serial.print("RTOT\n"); setToastShow("Razem wyzerowane"); }
   else if (i == 5) setShow(PG_SW);
   else if (i == 6) setShow(PG_PASS);
+  else if (i == 8) pinStart(5);   /* PATCH-ZEGAR */
   else if (i == 7) setToastShow(FW_ESP_TXT); else if (i == 2) setShow(PG_CMP); else if (i == 1) pinStart(4); else setToastShow("Ta opcja będzie w następnym etapie");
 }
 
@@ -854,8 +896,8 @@ static void cmpPageBuild() {
 
 static void setRootBuild()
 {
-  static const char *const mn[8] = {"Dozy", "Przepływomierz", "Kompensacja wybiegu", "Kasuj SESJĘ",
-                                    "Kasuj RAZEM", "Przełączniki", "Hasło", "Wersja"};
+  static const char *const mn[9] = {"Dozy", "Przepływomierz", "Kompensacja wybiegu", "Kasuj SESJĘ",
+                                    "Kasuj RAZEM", "Przełączniki", "Hasło", "Wersja", "Zegar"};
     static const char *const kt[13] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", ",", "0", "<", "OK"};
   static const int kv[13] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 0, 10, 11};
 
@@ -881,8 +923,8 @@ static void setRootBuild()
 
   for (int i = 0; i < PG_COUNT; i++) setPage[i] = setMkPage(setRoot); cmpPageBuild();
 
-  for (int i = 0; i < 8; i++)
-    setMkBtn(setPage[PG_MENU], mn[i], &lib_bold_32, 20 + (i % 2) * 390, 8 + (i / 2) * 86, 370, 76,
+  for (int i = 0; i < 9; i++)
+    setMkBtn(setPage[PG_MENU], mn[i], &lib_bold_32, 20 + (i % 2) * 390, 8 + (i / 2) * 80, 370, 70,
              setMenuCb, (void *)(intptr_t)i);
 
   for (int i = 0; i < UI_MAXD; i++)
